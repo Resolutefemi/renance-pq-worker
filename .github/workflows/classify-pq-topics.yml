@@ -1,0 +1,40 @@
+name: Classify Past Questions into Sections & Units
+
+on:
+  workflow_dispatch:
+    inputs:
+      exam:
+        description: "Which exam archive to classify (JAMB, WAEC, or ALL)"
+        required: true
+        default: "ALL"
+        type: choice
+        options:
+          - ALL
+          - JAMB
+          - WAEC
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install boto3 psycopg2-binary requests
+
+      - name: Run classification
+        env:
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          EXAM_FILTER: ${{ github.event.inputs.exam }}
+        run: python -u classify_pq_sections_units.py
