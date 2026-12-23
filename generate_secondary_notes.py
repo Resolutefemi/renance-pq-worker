@@ -193,30 +193,24 @@ Output ONLY valid JSON:
   "source": "study_pack"
 }}"""
 
-    for attempt in range(12):
-        try:
-            resp = requests.post(
-                f"{META_BASE_URL}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": META_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 16384,
-                    "temperature": 0.4,
-                },
-                timeout=120,
-            )
-            if resp.status_code in (429, 500, 502, 503, 504):
-                time.sleep(min(20, 2 ** attempt))
-                continue
-            resp.raise_for_status()
-            parsed = extract_json(resp.json()["choices"][0]["message"]["content"])
-            if parsed.get("notes") and len(parsed["notes"]) >= 3:
-                parsed["topic_id"] = unit["unit_id"]
-                parsed["source"] = "study_pack"
-                return unit["unit_id"], parsed
-        except Exception:
-            time.sleep(min(20, 2 ** attempt))
+    resp = requests.post(
+        f"{META_BASE_URL}/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "model": META_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 16384,
+            "temperature": 0.4,
+            "reasoning_effort": "low",
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    parsed = extract_json(resp.json()["choices"][0]["message"]["content"])
+    if parsed.get("notes") and len(parsed["notes"]) >= 3:
+        parsed["topic_id"] = unit["unit_id"]
+        parsed["source"] = "study_pack"
+        return unit["unit_id"], parsed
     raise RuntimeError(f"Failed unit {unit['unit_id']}")
 
 
