@@ -285,11 +285,12 @@ def main():
                 except Exception as e:
                     failed.append((uid, str(e)))
         if failed:
-            print(f"[{c_idx}/{len(courses)}] {course['course_id']} ({course['title']}) FAILED {len(failed)} units: {failed[:3]}", flush=True)
+            print(f"[{c_idx}/{len(courses)}] {course['course_id']} ({course['title']}) WARN {len(failed)} failed units (uploading {len(lessons_map)}/{len(course['units'])}): {failed[:3]}", flush=True)
+        ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"] if u["unit_id"] in lessons_map}
+        if not ordered:
             continue
-        ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"]}
         upload_and_sync(s3, course, ordered)
-        print(f"[{c_idx}/{len(courses)}] {course['course_id']} ({course['title']}) -> R2 ready ({len(ordered)} units) in {time.time()-t0:.1f}s", flush=True)
+        print(f"[{c_idx}/{len(courses)}] {course['course_id']} ({course['title']}) -> R2 ready ({len(ordered)}/{len(course['units'])} units) in {time.time()-t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":
