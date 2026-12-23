@@ -129,20 +129,26 @@ def load_pq_index(s3):
 
 def extract_json(text: str):
     text = text.strip()
+    dec = json.JSONDecoder(strict=False)
     try:
-        return json.loads(text)
+        obj, _ = dec.raw_decode(text)
+        return obj
     except Exception:
         pass
     m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if m:
         try:
-            return json.loads(m.group(1).strip())
+            obj, _ = dec.raw_decode(m.group(1).strip())
+            return obj
         except Exception:
             pass
     first = text.find("{")
-    last = text.rfind("}")
-    if first != -1 and last > first:
-        return json.loads(text[first : last + 1])
+    if first != -1:
+        try:
+            obj, _ = dec.raw_decode(text[first:])
+            return obj
+        except Exception:
+            pass
     raise ValueError("No JSON found")
 
 
