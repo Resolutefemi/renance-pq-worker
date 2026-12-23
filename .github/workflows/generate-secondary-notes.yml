@@ -1,0 +1,34 @@
+name: Generate Secondary Lesson Notes (JAMB/WAEC/NECO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      subject_filter:
+        description: "Optional subject filter (leave empty for all)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 psycopg2-binary requests
+
+      - name: Generate deduplicated secondary notes
+        env:
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          SUBJECT_FILTER: ${{ github.event.inputs.subject_filter }}
+        run: python3 generate_secondary_notes.py
