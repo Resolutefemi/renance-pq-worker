@@ -185,7 +185,7 @@ STRICT RULES:
 5. Adapt naturally to the topic:
    - If calculation-heavy: include **Normal Method** (full step-by-step working with units) AND **CBT Fast Method** (quick mental/shortcut trick), plus **at least 2 theory worked examples** where available.
    - If conceptual/non-calculation: do NOT force math—teach deeply with clear explanations and conceptual past-question examples.
-6. Include **inline labeled SVG diagrams** (`<svg viewBox="0 0 600 320" xmlns="http://www.w3.org/2000/svg">...</svg>`) directly inside the `body` where a diagram is needed (especially for Physics Waves, Meter Rule, Organic Chemistry structural formulas, Biology diagrams, etc.), and **Markdown tables** where useful (Accounting, Commerce, Economics, comparisons).
+6. Include **Markdown tables** where useful (Accounting, Commerce, Economics, comparisons). Do NOT generate inline `<svg>` diagrams.
 
 Output ONLY valid JSON:
 {{
