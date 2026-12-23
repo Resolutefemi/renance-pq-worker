@@ -193,7 +193,7 @@ Output ONLY valid JSON:
   "source": "study_pack"
 }}"""
 
-    for attempt in range(5):
+    for attempt in range(12):
         try:
             resp = requests.post(
                 f"{META_BASE_URL}/chat/completions",
@@ -207,7 +207,7 @@ Output ONLY valid JSON:
                 timeout=120,
             )
             if resp.status_code in (429, 500, 502, 503, 504):
-                time.sleep(2 ** attempt)
+                time.sleep(min(20, 2 ** attempt))
                 continue
             resp.raise_for_status()
             parsed = extract_json(resp.json()["choices"][0]["message"]["content"])
@@ -216,7 +216,7 @@ Output ONLY valid JSON:
                 parsed["source"] = "study_pack"
                 return unit["unit_id"], parsed
         except Exception:
-            time.sleep(2 ** attempt)
+            time.sleep(min(20, 2 ** attempt))
     raise RuntimeError(f"Failed unit {unit['unit_id']}")
 
 
