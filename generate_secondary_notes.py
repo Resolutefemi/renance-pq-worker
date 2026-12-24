@@ -199,25 +199,36 @@ Output ONLY valid JSON:
   "source": "study_pack"
 }}"""
 
-    resp = requests.post(
-        f"{META_BASE_URL}/chat/completions",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": META_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 16384,
-            "temperature": 0.4,
-            "reasoning_effort": "low",
-        },
-        timeout=120,
-    )
-    resp.raise_for_status()
-    parsed = extract_json(resp.json()["choices"][0]["message"]["content"])
-    if parsed.get("notes") and len(parsed["notes"]) >= 3:
-        parsed["topic_id"] = unit["unit_id"]
-        parsed["source"] = "study_pack"
-        return unit["unit_id"], parsed
-    raise RuntimeError(f"Failed unit {unit['unit_id']}")
+    last_err = None
+    for attempt in range(3):
+        key = META_KEYS[(META_KEYS.index(api_key) + attempt) % len(META_KEYS)]
+        try:
+            resp = requests.post(
+                f"{META_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": META_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 16384,
+                    "temperature": 0.4,
+                    "reasoning_effort": "low",
+                },
+                timeout=120,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"].get("content") or ""
+            if not content.strip():
+                raise ValueError("Empty response content")
+            parsed = extract_json(content)
+            if parsed.get("notes") and len(parsed["notes"]) >= 3:
+                parsed["topic_id"] = unit["unit_id"]
+                parsed["source"] = "study_pack"
+                return unit["unit_id"], parsed
+            raise RuntimeError(f"Failed unit {unit['unit_id']} (insufficient notes)")
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Failed unit {unit['unit_id']} after 3 attempts: {last_err}")
 
 
 def upload_and_sync(s3, course: dict, lessons_map: dict):
