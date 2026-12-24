@@ -266,9 +266,10 @@ def upload_and_sync(s3, course: dict, lessons_map: dict):
 
 
 def main():
+    backfill = os.environ.get("BACKFILL_MISSING", "").strip().lower() in ("1", "true", "yes")
     s3 = get_s3()
     courses = load_deduped_secondary_courses()
-    print(f"Loaded {len(courses)} deduplicated pending secondary courses.", flush=True)
+    print(f"Loaded {len(courses)} deduplicated {'ready/backfill' if backfill else 'pending'} secondary courses.", flush=True)
     if not courses:
         return
     pq_index = load_pq_index(s3)
@@ -276,6 +277,21 @@ def main():
     for c_idx, course in enumerate(courses, 1):
         t0 = time.time()
         lessons_map = {}
+        units_to_gen = course["units"]
+
+        if backfill:
+            r2_key = f"courses/{course['title']}.json"
+            try:
+                raw = s3.get_object(Bucket=BUCKET, Key=r2_key)["Body"].read()
+                existing_pack = json.loads(raw)
+                lessons_map = existing_pack.get("lessons", {}) or {}
+            except Exception:
+                lessons_map = {}
+            units_to_gen = [u for u in course["units"] if u["unit_id"] not in lessons_map]
+            if not units_to_gen:
+                continue
+            print(f"[{c_idx}/{len(courses)}] Backfilling {len(units_to_gen)} missing units for {course['code']} ({course['title']})", flush=True)
+
         failed = []
         with ThreadPoolExecutor(max_workers=max(6, len(META_KEYS) * 4)) as pool:
             futs = {
@@ -286,7 +302,7 @@ def main():
                     u,
                     pq_index.get(u["unit_id"], []),
                 ): u["unit_id"]
-                for i, u in enumerate(course["units"])
+                for i, u in enumerate(units_to_gen)
             }
             for fut in as_completed(futs):
                 uid = futs[fut]

@@ -8,6 +8,11 @@ on:
         required: false
         default: ""
         type: string
+      backfill_missing:
+        description: "Backfill missing units in already-ready courses"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   generate:
@@ -31,4 +36,5 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           SUBJECT_FILTER: ${{ github.event.inputs.subject_filter }}
+          BACKFILL_MISSING: ${{ github.event.inputs.backfill_missing }}
         run: python3 generate_secondary_notes.py
