@@ -1,0 +1,46 @@
+name: Generate University 1st Semester Notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      course_filter:
+        description: "Optional course code/title filter (leave empty for all)"
+        required: false
+        default: ""
+        type: string
+      course_limit:
+        description: "Optional max courses to generate per run (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      dry_run:
+        description: "List ungenerated 1st-semester courses without generating"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 psycopg2-binary requests
+
+      - name: Generate ungenerated 1st-semester university notes
+        env:
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          COURSE_FILTER: ${{ github.event.inputs.course_filter }}
+          COURSE_LIMIT: ${{ github.event.inputs.course_limit }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: python3 generate_university_first_semester.py
