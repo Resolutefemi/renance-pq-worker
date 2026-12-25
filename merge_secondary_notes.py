@@ -33,8 +33,17 @@ STOP_WORDS = {
 }
 
 
+BASE_ALIASES = {
+    "literature-in-english": "Literature in English",
+    "islamic religious studies": "Islamic Studies",
+    "general mathematics": "Mathematics",
+    "principles of accounts": "Financial Accounting",
+}
+
+
 def base_subject_title(title: str) -> str:
-    return EXAM_SUFFIX_RE.sub("", title.strip()).strip()
+    cleaned = EXAM_SUFFIX_RE.sub("", title.strip()).strip()
+    return BASE_ALIASES.get(cleaned.lower(), cleaned)
 
 
 def norm_key(text: str) -> str:
