@@ -1,0 +1,249 @@
+import json
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import boto3
+import psycopg2
+import requests
+
+META_BASE_URL = "https://api.meta.ai/v1"
+META_MODEL = "muse-ember-1.1"
+META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
+
+R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+R2_AK = os.environ["R2_ACCESS_KEY_ID"]
+R2_SK = os.environ["R2_SECRET_ACCESS_KEY"]
+BUCKET = "renance"
+DB_URL = os.environ["SUPABASE_DATABASE_URL"]
+COURSE_FILTER = os.environ.get("COURSE_FILTER", "").strip().lower()
+DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
+LIMIT = int(os.environ.get("COURSE_LIMIT", "0") or "0")
+
+
+def get_s3():
+    return boto3.client(
+        "s3",
+        endpoint_url=R2_ENDPOINT,
+        aws_access_key_id=R2_AK,
+        aws_secret_access_key=R2_SK,
+        region_name="auto",
+    )
+
+
+def is_first_semester_code(code: str) -> bool:
+    """Nigerian university convention: odd trailing digit in course code = 1st semester (e.g. MTH 101, PHY 103)."""
+    m = re.search(r"(\d{3})\s*$", (code or "").strip())
+    if not m:
+        return False
+    return int(m.group(1)[-1]) % 2 == 1
+
+
+def load_pending_first_semester_courses():
+    with psycopg2.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT c.course_id, c.code, c.title, c.level, COALESCE(c.dept_id, '')
+                FROM learn.courses c
+                WHERE c.course_id NOT LIKE 'SEC-%'
+                  AND LOWER(COALESCE(c.body, 'tertiary')) = 'tertiary'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM learn.course_packs cp
+                      WHERE cp.course_id = c.course_id AND cp.status = 'ready'
+                  )
+                ORDER BY c.level ASC, c.code ASC, c.course_id ASC;
+            """)
+            rows = cur.fetchall()
+
+            courses = []
+            seen_codes = set()
+            for cid, code, title, level, dept_id in rows:
+                if not is_first_semester_code(code):
+                    continue
+                if COURSE_FILTER and COURSE_FILTER not in (code or "").lower() and COURSE_FILTER not in (title or "").lower():
+                    continue
+                norm_code = re.sub(r"\s+", "", (code or "")).upper()
+                if norm_code and norm_code in seen_codes:
+                    continue
+                if norm_code:
+                    seen_codes.add(norm_code)
+
+                cur.execute(
+                    "SELECT section, title FROM learn.course_sections WHERE course_id = %s ORDER BY section;",
+                    (cid,),
+                )
+                sec_map = {s: t for s, t in cur.fetchall()}
+                cur.execute(
+                    "SELECT unit_id, section, title FROM learn.units WHERE course_id = %s ORDER BY section, seq;",
+                    (cid,),
+                )
+                units = [
+                    {
+                        "unit_id": uid,
+                        "section": sec,
+                        "section_title": sec_map.get(sec, f"Section {sec}"),
+                        "title": utitle,
+                    }
+                    for uid, sec, utitle in cur.fetchall()
+                ]
+                if units:
+                    courses.append({
+                        "course_id": cid,
+                        "code": code,
+                        "title": title,
+                        "level": level,
+                        "dept_id": dept_id,
+                        "units": units,
+                    })
+                if LIMIT > 0 and len(courses) >= LIMIT:
+                    break
+    return courses
+
+
+def extract_json(text: str):
+    text = text.strip()
+    dec = json.JSONDecoder(strict=False)
+    try:
+        obj, _ = dec.raw_decode(text)
+        return obj
+    except Exception:
+        pass
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if m:
+        try:
+            obj, _ = dec.raw_decode(m.group(1).strip())
+            return obj
+        except Exception:
+            pass
+    first = text.find("{")
+    if first != -1:
+        obj, _ = dec.raw_decode(text[first:])
+        return obj
+    raise ValueError("No JSON found")
+
+
+def generate_unit_note(api_key: str, course: dict, unit: dict) -> tuple[str, dict]:
+    prompt = f"""You are a Nigerian university textbook author writing a clear, rigorous, student-friendly lecture note for undergraduates on:
+Course: {course['code']} - {course['title']}
+Section: {unit['section_title']}
+Topic: {unit['title']}
+
+STRICT RULES:
+1. Write at **university undergraduate level** — clear, structured, defining every technical term, symbol, and theorem immediately.
+2. Jump straight into teaching (NO meta-filler like "This unit develops..." or "In this lesson...").
+3. **Bold all key terms and definitions**, use generous spacing (`\\n\\n`), and use **Note:** inline for important reminders.
+4. For quantitative/calculation topics: include **2–3 fully worked examples** with step-by-step derivations and units.
+5. For conceptual topics: include real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`).
+
+Output ONLY valid JSON:
+{{
+  "topic_id": "{unit['unit_id']}",
+  "title": "Natural lecture title",
+  "summary": "2-3 sentence clear overview",
+  "notes": [
+    {{"heading": "Natural section heading", "body": "..."}}
+  ],
+  "key_points": ["...", "...", "...", "...", "..."],
+  "source": "study_pack"
+}}"""
+
+    last_err = None
+    for attempt in range(3):
+        key = META_KEYS[(META_KEYS.index(api_key) + attempt) % len(META_KEYS)]
+        try:
+            resp = requests.post(
+                f"{META_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": META_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 16384,
+                    "temperature": 0.4,
+                    "reasoning_effort": "low",
+                },
+                timeout=120,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"].get("content") or ""
+            parsed = extract_json(content)
+            if parsed.get("notes") and len(parsed["notes"]) >= 3:
+                parsed["topic_id"] = unit["unit_id"]
+                parsed["source"] = "study_pack"
+                return unit["unit_id"], parsed
+            raise RuntimeError("Insufficient notes")
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Failed unit {unit['unit_id']}: {last_err}")
+
+
+def upload_and_sync(s3, course: dict, lessons_map: dict):
+    cid = course["course_id"]
+    title = course["title"]
+    clean_code = re.sub(r"\s+", "", course["code"]).upper()
+    r2_key = f"courses/{title}.json"
+    pack = {
+        "v": 1,
+        "course_id": cid,
+        "title": title,
+        "code": clean_code,
+        "lessons": lessons_map,
+    }
+    body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    s3.put_object(Bucket=BUCKET, Key=r2_key, Body=body, ContentType="application/json")
+    words = sum(len(n.get("body", "").split()) for l in lessons_map.values() for n in (l.get("notes") or []))
+    with psycopg2.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO learn.course_packs (course_id, code, title, r2_key, status, units, words, mcqs, theory, note, generated_at, updated_at)
+                VALUES (%s, %s, %s, %s, 'ready', %s, %s, 0, 0, 'muse-ember-1.1 university 1st semester notes', NOW(), NOW())
+                ON CONFLICT (course_id) DO UPDATE SET
+                    r2_key = EXCLUDED.r2_key,
+                    status = 'ready',
+                    units = EXCLUDED.units,
+                    words = EXCLUDED.words,
+                    note = EXCLUDED.note,
+                    updated_at = NOW();
+                """,
+                (cid, course["code"], title, r2_key, len(lessons_map), words),
+            )
+            conn.commit()
+
+
+def main():
+    courses = load_pending_first_semester_courses()
+    print(f"Found {len(courses)} ungenerated 1st-semester university courses (DRY_RUN={DRY_RUN}, LIMIT={LIMIT}).", flush=True)
+    for i, c in enumerate(courses[:50], 1):
+        print(f"  [{i}] {c['code']} - {c['title']} ({len(c['units'])} units)", flush=True)
+    if DRY_RUN or not courses or not META_KEYS:
+        return
+
+    s3 = get_s3()
+    for c_idx, course in enumerate(courses, 1):
+        t0 = time.time()
+        lessons_map = {}
+        failed = []
+        with ThreadPoolExecutor(max_workers=max(6, len(META_KEYS) * 4)) as pool:
+            futs = {
+                pool.submit(generate_unit_note, META_KEYS[i % len(META_KEYS)], course, u): u["unit_id"]
+                for i, u in enumerate(course["units"])
+            }
+            for fut in as_completed(futs):
+                uid = futs[fut]
+                try:
+                    u_id, rec = fut.result()
+                    lessons_map[u_id] = rec
+                except Exception as e:
+                    failed.append((uid, str(e)))
+        if failed:
+            print(f"[{c_idx}/{len(courses)}] {course['code']} WARN {len(failed)} failed units: {failed[:3]}", flush=True)
+        ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"] if u["unit_id"] in lessons_map}
+        if ordered:
+            upload_and_sync(s3, course, ordered)
+            print(f"[{c_idx}/{len(courses)}] {course['code']} ({course['title']}) -> R2 ready ({len(ordered)}/{len(course['units'])}) in {time.time()-t0:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
