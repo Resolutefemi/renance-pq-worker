@@ -1,0 +1,52 @@
+name: Merge & Deduplicate Secondary Notes (JAMB/WAEC/NECO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      subject_filter:
+        description: "Optional base subject filter (leave empty for all)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Audit only — do not upload, update DB, or delete"
+        required: false
+        default: false
+        type: boolean
+      generate_missing:
+        description: "Generate truly missing units with mixed JAMB/WAEC/NECO refs"
+        required: false
+        default: false
+        type: boolean
+      delete_old_packs:
+        description: "Delete old per-exam-body R2 packs after merging each subject"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 psycopg2-binary requests
+
+      - name: Merge & deduplicate secondary notes
+        env:
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          SUBJECT_FILTER: ${{ github.event.inputs.subject_filter }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          GENERATE_MISSING: ${{ github.event.inputs.generate_missing }}
+          DELETE_OLD_PACKS: ${{ github.event.inputs.delete_old_packs }}
+        run: python3 merge_secondary_notes.py
