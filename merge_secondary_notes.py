@@ -25,7 +25,7 @@ DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "y
 DELETE_OLD_PACKS = os.environ.get("DELETE_OLD_PACKS", "true").strip().lower() in ("1", "true", "yes")
 GENERATE_MISSING = os.environ.get("GENERATE_MISSING", "true").strip().lower() in ("1", "true", "yes")
 
-EXAM_SUFFIX_RE = re.compile(r"\s*\((?:JAMB|WAEC|NECO|UTME|SSCE)\)\s*$", re.IGNORECASE)
+EXAM_SUFFIX_RE = re.compile(r"\s*\((?:JAMB|WAEC|NECO|WASSCE|UTME|SSCE)\)\s*$", re.IGNORECASE)
 STOP_WORDS = {
     "the", "and", "for", "with", "from", "that", "this", "into", "over", "under",
     "unit", "section", "part", "topic", "introduction", "basics", "overview",
