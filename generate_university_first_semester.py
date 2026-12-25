@@ -32,6 +32,28 @@ def get_s3():
     )
 
 
+JUNK_TITLE_RE = re.compile(
+    r"^(?:this\s+is|this\s+must|was\s+failed|is\s+given|and\s+is|indicate\s+that|he/she|students\s+must|it\s+will\s+not|same\s+description|prerequisite|note:|see\s+above)",
+    re.IGNORECASE,
+)
+
+
+def is_clean_title(title: str) -> bool:
+    t = (title or "").strip()
+    if len(t) < 4 or len(t) > 120:
+        return False
+    # Reject lowercase sentence fragments scraped from PDF handbooks
+    if t[0].islower():
+        return False
+    if JUNK_TITLE_RE.search(t):
+        return False
+    if "he/she" in t.lower() or "core courses," in t.lower() or "elective course" in t.lower():
+        return False
+    if "same description as" in t.lower() or "intended to be taught" in t.lower():
+        return False
+    return True
+
+
 def is_first_semester_code(code: str) -> bool:
     """Nigerian university convention: odd trailing digit in course code = 1st semester (e.g. MTH 101, PHY 103)."""
     m = re.search(r"(\d{3})\s*$", (code or "").strip())
@@ -60,6 +82,8 @@ def load_pending_first_semester_courses():
             seen_codes = set()
             for cid, code, title, level, dept_id in rows:
                 if not is_first_semester_code(code):
+                    continue
+                if not is_clean_title(title):
                     continue
                 if COURSE_FILTER and COURSE_FILTER not in (code or "").lower() and COURSE_FILTER not in (title or "").lower():
                     continue
