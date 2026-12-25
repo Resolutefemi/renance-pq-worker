@@ -57,7 +57,7 @@ def load_deduped_secondary_courses():
             seen_subjects = set()
             courses = []
             for cid, code, title, level, body in rows:
-                norm_subj = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+                norm_subj = re.sub(r"\s*\((?:jamb|waec|neco|utme|ssce)\)\s*$", "", title.lower()).strip(); norm_subj = re.sub(r"[^a-z0-9]+", " ", norm_subj).strip()
                 if SUBJECT_FILTER and SUBJECT_FILTER not in norm_subj:
                     continue
                 if norm_subj in seen_subjects:
