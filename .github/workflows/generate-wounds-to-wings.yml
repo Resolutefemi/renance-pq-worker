@@ -1,0 +1,32 @@
+name: Generate Wounds to Wings (1,000+ UTME Novel Qs)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  generate-wings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 requests
+
+      - name: Generate Wounds to Wings bank & update R2
+        env:
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python3 generate_wounds_to_wings.py
+
+      - name: Upload wounds-to-wings.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wounds-to-wings-json
+          path: wounds-to-wings.json
