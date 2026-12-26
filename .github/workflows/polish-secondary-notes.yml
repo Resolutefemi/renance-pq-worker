@@ -1,0 +1,52 @@
+name: Polish Secondary Subject Notes (Headings, NOTE:, Direct Voice)
+
+on:
+  workflow_dispatch:
+    inputs:
+      subject_filter:
+        description: "Optional subject name filter (e.g. 'biology' — leave empty for all 34 subjects)"
+        required: false
+        default: ""
+        type: string
+      subject_limit:
+        description: "Max subjects to process in this run (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      force_repolish:
+        description: "Re-polish units already stamped with polished_v=1"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Audit counts without calling AI or uploading to R2"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  polish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 psycopg2-binary requests
+
+      - name: Polish secondary subject notes in R2
+        env:
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          SUBJECT_FILTER: ${{ github.event.inputs.subject_filter }}
+          SUBJECT_LIMIT: ${{ github.event.inputs.subject_limit }}
+          FORCE_REPOLISH: ${{ github.event.inputs.force_repolish }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: python3 polish_secondary_notes.py
