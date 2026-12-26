@@ -110,12 +110,22 @@ REJECT_TITLE_WORDS = (
     "statue", "sculpture", "painting", "portrait", "map of", "locator",
     "-de.", "_de.", "-fr.", "_fr.", "-ru.", "_ru.", "-es.", "_es.",
     "-pt.", "_pt.", "-it.", "_it.", "-ja.", "_ja.", "-zh.", "_zh.",
-    "-ar.", "_ar.", "-nl.", "_nl.", "-pl.", "_pl.", "unlabeled", "blank",
-    "tamil", "hindi", "bengali", "arabic", "french", "german", "spanish",
-    "russian", "chinese", "japanese", "catalan", "esperanto", "polish",
-    "dutch", "portuguese", "italian", "korean", "turkish", "urdu",
+    "-ar.", "_ar.", "-nl.", "_nl.", "-pl.", "_pl.", "unlabeled", "unlabelled",
+    "blank", "tamil", "hindi", "bengali", "arabic", "french", "german",
+    "spanish", "russian", "chinese", "japanese", "catalan", "esperanto",
+    "polish", "dutch", "portuguese", "italian", "korean", "turkish", "urdu",
     "telugu", "malayalam", "greek", "persian", "hebrew", "swedish",
 )
+
+# Match numbered-only / key-only diagram titles (e.g. "Anatomy of the Human Ear-Number.svg")
+REJECT_NUMBERED_RE = re.compile(
+    r"(?:[-_ (](?:number|numbered|num|unlabelled|unlabeled|blank|key)[-_ ).]|"
+    r"(?:number|numbered|unlabelled|unlabeled|blank)\.(?:svg|png|jpe?g)$)",
+    re.IGNORECASE,
+)
+
+# Match non-English two-letter language tags before file extension (e.g. -bn.svg, -eo.svg, -ca.svg)
+NON_EN_SUFFIX_RE = re.compile(r"[-_ ]([a-z]{2})\.(?:svg|png|jpe?g)$", re.IGNORECASE)
 
 PREFER_TITLE_WORDS = (
     "diagram", "labeled", "labelled", "structure", "anatomy", "cross section",
@@ -129,7 +139,34 @@ def strip_html(raw: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", " ", raw)).strip()
 
 
-def score_candidate(title: str, info: dict, query: str) -> float:
+def extract_numbered_legend(raw_desc: str, max_items: int = 16) -> str:
+    """Extract '1 = ... 2 = ...' or '1. ... 2. ...' legend captions from Wikimedia ImageDescription."""
+    text = strip_html(raw_desc)
+    if not text:
+        return ""
+    text = re.sub(r"\s+", " ", text)
+    # Pattern: 1 = Foo, 2 = Bar or 1: Foo 2: Bar or 1. Foo 2. Bar
+    matches = re.findall(
+        r"\b(\d{1,2})\s*[=:\.]\s*([^;,\n]{2,45}?)(?=[,;]\s*\d{1,2}\s*[=:\.]|\s+\d{1,2}\s*[=:\.]|[;\n]|$)",
+        text,
+    )
+    cleaned = []
+    seen = set()
+    for num, label in matches:
+        lbl = label.strip(" .,-:;")
+        if not lbl or len(lbl) < 2 or num in seen:
+            continue
+        if lbl.lower() in ("the", "and", "see", "file", "http", "https"):
+            continue
+        seen.add(num)
+        cleaned.append(f"{num}: {lbl}")
+        if len(cleaned) >= max_items:
+            break
+    # Require at least 3 numbered entries so normal prose like "Fig. 1" doesn't trigger
+    return "; ".join(cleaned) if len(cleaned) >= 3 else ""
+
+
+def score_candidate(title: str, info: dict, query: str, allow_numbered: bool = False) -> float:
     mime = info.get("mime", "")
     if mime not in ("image/svg+xml", "image/png", "image/jpeg"):
         return -999.0
@@ -145,8 +182,10 @@ def score_candidate(title: str, info: dict, query: str) -> float:
     tl = title.lower()
     if any(bad in tl for bad in REJECT_TITLE_WORDS):
         return -999.0
-    # Reject non-English two-letter language tags before file extension (e.g. -bn.svg, -eo.svg, -ca.svg)
-    lang_m = re.search(r"[-_ ]([a-z]{2})\.(?:svg|png|jpe?g)$", tl)
+    if REJECT_NUMBERED_RE.search(tl):
+        if not allow_numbered:
+            return -999.0
+    lang_m = NON_EN_SUFFIX_RE.search(tl)
     if lang_m and lang_m.group(1) != "en":
         return -999.0
 
@@ -175,9 +214,16 @@ def score_candidate(title: str, info: dict, query: str) -> float:
             score += 6.0
 
     extmeta = info.get("extmetadata", {}) or {}
-    desc = strip_html((extmeta.get("ImageDescription") or {}).get("value", "")).lower()
+    raw_desc = (extmeta.get("ImageDescription") or {}).get("value", "")
+    desc = strip_html(raw_desc).lower()
     if "english" in desc or "diagram" in desc or "labeled" in desc:
         score += 6.0
+
+    # Penalize numbered-only fallbacks so text-labeled diagrams always win when available
+    if REJECT_NUMBERED_RE.search(tl):
+        score -= 22.0
+        if extract_numbered_legend(raw_desc):
+            score += 8.0
 
     # Require at least one core concept keyword in the file title so we never
     # match unrelated diagrams like insect wing veins for a flower query.
@@ -224,7 +270,34 @@ def search_wikimedia_best(query: str) -> dict | None:
 
     best = None
     best_score = -1.0
+    fallback = None
+    fallback_score = -1.0
     seen_titles = set()
+
+    def _build_entry(title: str, info: dict, sc: float, is_numbered: bool) -> dict:
+        extmeta = info.get("extmetadata", {}) or {}
+        mime = info.get("mime", "")
+        ext = ".svg" if mime == "image/svg+xml" else (".png" if mime == "image/png" else ".jpg")
+        dl_url = info.get("url", "")
+        if mime != "image/svg+xml" and info.get("thumburl") and int(info.get("width", 0) or 0) > 1200:
+            dl_url = info["thumburl"]
+        raw_desc = (extmeta.get("ImageDescription") or {}).get("value", "")
+        legend = extract_numbered_legend(raw_desc) if is_numbered else ""
+        return {
+            "title": title,
+            "url": dl_url,
+            "source_page": info.get("descriptionurl", ""),
+            "mime": mime,
+            "ext": ext,
+            "width": info.get("width", 0),
+            "height": info.get("height", 0),
+            "size": info.get("size", 0),
+            "license": strip_html((extmeta.get("LicenseShortName") or {}).get("value", "CC")),
+            "artist": strip_html((extmeta.get("Artist") or {}).get("value", "Wikimedia Commons")),
+            "score": round(sc, 1),
+            "is_numbered": is_numbered,
+            "legend": legend,
+        }
 
     for q in queries:
         data1 = _wiki_get({
@@ -259,31 +332,70 @@ def search_wikimedia_best(query: str) -> dict | None:
             if not infos:
                 continue
             info = infos[0]
-            sc = score_candidate(title, info, clean_q)
-            if sc > best_score:
-                extmeta = info.get("extmetadata", {}) or {}
-                mime = info.get("mime", "")
-                ext = ".svg" if mime == "image/svg+xml" else (".png" if mime == "image/png" else ".jpg")
-                dl_url = info.get("url", "")
-                if mime != "image/svg+xml" and info.get("thumburl") and int(info.get("width", 0) or 0) > 1200:
-                    dl_url = info["thumburl"]
-                best_score = sc
-                best = {
-                    "title": title,
-                    "url": dl_url,
-                    "source_page": info.get("descriptionurl", ""),
-                    "mime": mime,
-                    "ext": ext,
-                    "width": info.get("width", 0),
-                    "height": info.get("height", 0),
-                    "size": info.get("size", 0),
-                    "license": strip_html((extmeta.get("LicenseShortName") or {}).get("value", "CC")),
-                    "artist": strip_html((extmeta.get("Artist") or {}).get("value", "Wikimedia Commons")),
-                    "score": round(sc, 1),
-                }
+            is_num = bool(REJECT_NUMBERED_RE.search(title))
+            if not is_num:
+                sc = score_candidate(title, info, clean_q, allow_numbered=False)
+                if sc > best_score:
+                    best_score = sc
+                    best = _build_entry(title, info, sc, is_numbered=False)
+            else:
+                sc = score_candidate(title, info, clean_q, allow_numbered=True)
+                if sc > fallback_score:
+                    fallback_score = sc
+                    fallback = _build_entry(title, info, sc, is_numbered=True)
         if best_score >= 55.0:
             break
-    return best if best_score >= 25.0 else None
+
+    if best and best_score >= 25.0:
+        return best
+    if fallback and fallback_score >= 20.0:
+        return fallback
+    return None
+
+
+def resolve_diagram_placeholder(query: str, index_entries: list[dict], domain: str | None = None, min_score: float = 0.5) -> dict | None:
+    """Match an AI-emitted `[[DIAGRAM: keywords]]` placeholder against diagrams_index.json entries."""
+    q_tokens = {t for t in re.findall(r"[a-z0-9]{3,}", query.lower()) if t not in {"diagram", "labeled", "labelled", "image", "chart", "figure", "the", "and", "for", "with"}}
+    if not q_tokens:
+        return None
+    best = None
+    best_score = 0.0
+    for entry in index_entries:
+        if domain and entry.get("domain") and entry["domain"] != domain:
+            continue
+        kw_tokens = set()
+        for kw in entry.get("kw", []):
+            kw_tokens.update(re.findall(r"[a-z0-9]{3,}", str(kw).lower()))
+        kw_tokens.update(re.findall(r"[a-z0-9]{3,}", str(entry.get("id", "")).replace("_", " ").lower()))
+        if not kw_tokens:
+            continue
+        overlap = len(q_tokens & kw_tokens)
+        if overlap == 0:
+            continue
+        sc = overlap / len(q_tokens)
+        if sc > best_score:
+            best_score = sc
+            best = entry
+    return best if best_score >= min_score else None
+
+
+def build_index_entries(manifest: dict) -> list[dict]:
+    """Build compact AI-searchable index entries from the full R2 manifest."""
+    entries = []
+    for slug, meta in sorted(manifest.items()):
+        kw = list(meta.get("keywords") or [])
+        if not kw:
+            kw = [w for w in slug.replace("_", " ").split() if len(w) >= 3]
+        item = {
+            "id": slug,
+            "url": meta.get("path", ""),
+            "kw": kw[:10],
+            "domain": meta.get("domain", "general"),
+        }
+        if meta.get("legend"):
+            item["legend"] = meta["legend"]
+        entries.append(item)
+    return entries
 
 
 def find_best_concepts_for_lesson(lesson: dict, max_per_unit: int = 2) -> list[tuple[int, str, str]]:
@@ -439,13 +551,20 @@ def main():
                     "artist": found["artist"],
                     "source_page": found["source_page"],
                     "mime": found["mime"],
+                    "domain": args.subject.lower().replace(" ", "_"),
                 }
+                if found.get("is_numbered"):
+                    entry["is_numbered"] = True
+                if found.get("legend"):
+                    entry["legend"] = found["legend"]
                 manifest[slug] = entry
                 time.sleep(0.2)
 
             notes = lesson.get("notes", [])
             if note_idx < len(notes):
                 img_md = f"\n\n![{slug.replace('_', ' ').title()} Diagram]({entry['path']})"
+                if entry.get("legend"):
+                    img_md += f"\n\n*Key: {entry['legend']}*"
                 if entry["path"] not in notes[note_idx].get("body", ""):
                     notes[note_idx]["body"] = notes[note_idx].get("body", "").rstrip() + img_md
                     attached += 1
@@ -455,6 +574,13 @@ def main():
             Bucket=bucket,
             Key=manifest_key,
             Body=json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+            ContentType="application/json",
+        )
+        index_entries = build_index_entries(manifest)
+        s3.put_object(
+            Bucket=bucket,
+            Key="qimages/diagrams_index.json",
+            Body=json.dumps(index_entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             ContentType="application/json",
         )
         s3.put_object(
