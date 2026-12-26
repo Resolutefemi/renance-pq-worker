@@ -60,7 +60,8 @@ def get_s3():
 
 def call_muse(key_idx: int, system_prompt: str, user_prompt: str, max_tokens: int = 8192) -> str:
     last_err = None
-    for attempt in range(5):
+    prompt = f"{system_prompt}\n\n{user_prompt}"
+    for attempt in range(6):
         api_key = META_KEYS[(key_idx + attempt) % len(META_KEYS)]
         try:
             resp = requests.post(
@@ -71,10 +72,7 @@ def call_muse(key_idx: int, system_prompt: str, user_prompt: str, max_tokens: in
                 },
                 json={
                     "model": META_MODEL,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
+                    "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.45,
                     "max_tokens": max_tokens,
                 },
@@ -85,7 +83,12 @@ def call_muse(key_idx: int, system_prompt: str, user_prompt: str, max_tokens: in
                 continue
             resp.raise_for_status()
             data = resp.json()
-            return data["choices"][0]["message"]["content"]
+            msg = data["choices"][0]["message"]
+            content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+            if not content:
+                time.sleep(2 * (attempt + 1))
+                continue
+            return content
         except Exception as exc:
             last_err = exc
             time.sleep(2 * (attempt + 1))
@@ -94,13 +97,35 @@ def call_muse(key_idx: int, system_prompt: str, user_prompt: str, max_tokens: in
 
 def extract_json_array(raw: str) -> list[dict]:
     s = raw.strip()
-    s = re.sub(r"^```(?:json)?\s*", "", s)
-    s = re.sub(r"\s*```$", "", s)
+    dec = json.JSONDecoder(strict=False)
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", s)
+    if m:
+        s = m.group(1).strip()
     start = s.find("[")
-    end = s.rfind("]")
-    if start != -1 and end != -1 and end > start:
-        s = s[start : end + 1]
-    return json.loads(s)
+    if start != -1:
+        try:
+            obj, _ = dec.raw_decode(s[start:])
+            if isinstance(obj, list):
+                return obj
+        except Exception:
+            pass
+    # Fallback: salvage complete {...} objects from truncated array
+    objs = []
+    pos = max(0, start)
+    while pos < len(s):
+        idx = s.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(s, idx)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            pos = end
+        except Exception:
+            pos = idx + 1
+    if objs:
+        return objs
+    raise ValueError(f"No JSON array/objects found in response: {s[:200]}")
 
 
 def classify_unit(stem: str) -> tuple[str, str]:
@@ -233,14 +258,14 @@ def main():
     solved_assignments = []
     generated_by_ch = {c["chapter"]: [] for c in chapters}
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futs = {}
         futs[pool.submit(solve_assignments, assignments, summaries_blob)] = ("assign", 0, 0)
         for c in chapters:
             ch_num = c["chapter"]
             ch_title = CHAPTER_TITLES.get(ch_num, f"Chapter {ch_num}")
-            for b in (1, 2):
-                futs[pool.submit(generate_chapter_batch, ch_num, ch_title, c["summary"], c["questions"], b, 25)] = ("gen", ch_num, b)
+            for b in (1, 2, 3, 4):
+                futs[pool.submit(generate_chapter_batch, ch_num, ch_title, c["summary"], c["questions"], b, 15)] = ("gen", ch_num, b)
 
         for fut in as_completed(futs):
             kind, ch_num, batch_no = futs[fut]
