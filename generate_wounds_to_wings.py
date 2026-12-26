@@ -169,27 +169,44 @@ def balance_mcq_options(mcqs: list[dict]) -> list[dict]:
     return out
 
 
-def solve_assignments(assignments: list[dict], summaries_blob: str) -> list[dict]:
+def solve_assignments(assignments: list[dict], summaries_blob: str, existing_assign_map: dict[str, dict] | None = None) -> list[dict]:
+    existing_assign_map = existing_assign_map or {}
+    pending = []
+    out = []
+    for q in assignments:
+        ns = re.sub(r"[^a-z0-9]+", " ", q["stem"].lower()).strip()
+        if ns in existing_assign_map:
+            out.append({**q, "answer": existing_assign_map[ns]["answer"], "explanation": existing_assign_map[ns].get("explanation", "")})
+        else:
+            pending.append(q)
+
+    if not pending:
+        return out
+
     sys_p = (
         "You are an expert Nigerian UTME English literature tutor. "
         "Given the chapter summaries of the JAMB novel 'Wounds to Wings' and a batch of MCQs, "
         "return ONLY a JSON array of objects: [{\"num\": <int>, \"answer\": \"A\"|\"B\"|\"C\"|\"D\", \"explanation\": \"<1-2 concise sentences>\"}]."
     )
     solved = {}
-    for batch_idx in range(0, len(assignments), 20):
-        batch = assignments[batch_idx : batch_idx + 20]
+    for batch_idx in range(0, len(pending), 10):
+        batch = pending[batch_idx : batch_idx + 10]
         user_p = f"CHAPTER SUMMARIES:\n{summaries_blob}\n\nQUESTIONS:\n{json.dumps(batch, ensure_ascii=False)}"
-        raw = call_muse(batch_idx, sys_p, user_p, max_tokens=4096)
-        arr = extract_json_array(raw)
-        for item in arr:
-            num = int(item["num"])
-            ans = str(item["answer"]).strip().upper()
-            if ans in ("A", "B", "C", "D"):
-                solved[num] = (ans, str(item.get("explanation") or "").strip())
-    out = []
-    for q in assignments:
-        ans, exp = solved.get(q["num"], ("A", ""))
-        out.append({**q, "answer": ans, "explanation": exp})
+        try:
+            raw = call_muse(batch_idx, sys_p, user_p, max_tokens=4096)
+            arr = extract_json_array(raw)
+            for item in arr:
+                num = int(item["num"])
+                ans = str(item["answer"]).strip().upper()
+                if ans in ("A", "B", "C", "D"):
+                    solved[num] = (ans, str(item.get("explanation") or "").strip())
+            print(f"[assign batch {batch_idx // 10 + 1}] solved {len([q for q in batch if q['num'] in solved])}/{len(batch)}")
+        except Exception as exc:
+            print(f"[assign batch {batch_idx // 10 + 1} ERROR] {exc}")
+    for q in pending:
+        if q["num"] in solved:
+            ans, exp = solved[q["num"]]
+            out.append({**q, "answer": ans, "explanation": exp})
     return out
 
 
@@ -240,6 +257,9 @@ def generate_chapter_batch(ch_num: int, ch_title: str, summary: str, existing_qs
     return valid
 
 
+TARGET_MIN_QUESTIONS = 1050
+
+
 def main():
     with open("wounds_seed.json", "r", encoding="utf-8") as f:
         seed = json.load(f)
@@ -251,51 +271,38 @@ def main():
         for c in chapters
     )
 
-    print(f"Loaded {len(chapters)} chapters ({sum(len(c['questions']) for c in chapters)} PDF Qs) + {len(assignments)} assignments.")
+    def norm_stem(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+    s3 = get_s3()
+    existing_questions = []
+    existing_assign_map = {}
+    try:
+        obj = s3.get_object(Bucket=BUCKET, Key="wings/wounds-to-wings.json")
+        existing_doc = json.loads(obj["Body"].read().decode("utf-8"))
+        existing_questions = existing_doc.get("questions", [])
+        for q in existing_questions:
+            if q.get("source") == "assignment" and q.get("answer") in ("A", "B", "C", "D"):
+                existing_assign_map[norm_stem(q["stem"])] = q
+        print(f"Loaded existing R2 pool: {len(existing_questions)} questions ({len(existing_assign_map)} assignments).")
+    except Exception as exc:
+        print(f"No existing R2 pool found (starting fresh): {exc}")
+
+    print(f"Seed: {len(chapters)} chapters ({sum(len(c['questions']) for c in chapters)} PDF Qs) + {len(assignments)} assignments.")
     print(f"Using {len(META_KEYS)} Meta Muse keys.")
 
-    # 1. Solve assignments + generate 25x2 = 50 new questions per chapter in parallel
-    solved_assignments = []
-    generated_by_ch = {c["chapter"]: [] for c in chapters}
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = {}
-        futs[pool.submit(solve_assignments, assignments, summaries_blob)] = ("assign", 0, 0)
-        for c in chapters:
-            ch_num = c["chapter"]
-            ch_title = CHAPTER_TITLES.get(ch_num, f"Chapter {ch_num}")
-            for b in (1, 2, 3, 4):
-                futs[pool.submit(generate_chapter_batch, ch_num, ch_title, c["summary"], c["questions"], b, 15)] = ("gen", ch_num, b)
-
-        for fut in as_completed(futs):
-            kind, ch_num, batch_no = futs[fut]
-            try:
-                res = fut.result()
-                if kind == "assign":
-                    solved_assignments = res
-                    print(f"[assign] solved {len(res)} assignment Qs")
-                else:
-                    generated_by_ch[ch_num].extend(res)
-                    print(f"[ch {ch_num} batch {batch_no}] generated {len(res)} Qs")
-            except Exception as exc:
-                print(f"[ERROR] {kind} ch={ch_num} b={batch_no}: {exc}")
-
-    # 2. Combine & deduplicate all questions
     seen_stems = set()
     all_questions = []
     chapters_clean = []
 
-    def norm_stem(s: str) -> str:
-        return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
-
-    def add_q(raw_q: dict, chapter_num: int, source: str):
+    def add_q(raw_q: dict, chapter_num: int, source: str) -> bool:
         ns = norm_stem(raw_q["stem"])
         if not ns or ns in seen_stems:
-            return
+            return False
         opts = raw_q.get("options") or {}
         ans = str(raw_q.get("answer") or "").strip().upper()
         if set(opts.keys()) != {"A", "B", "C", "D"} or ans not in opts:
-            return
+            return False
         seen_stems.add(ns)
         unit_id, topic = classify_unit(raw_q["stem"])
         all_questions.append({
@@ -315,21 +322,70 @@ def main():
             "chapter": chapter_num,
             "source": source,
         })
+        return True
 
+    # 1. Keep all existing questions from R2 first (preserves the 886 already generated)
+    for q in existing_questions:
+        add_q(q, int(q.get("chapter") or 0), str(q.get("source") or "generated"))
+
+    # 2. Ensure all PDF seed questions are included
     for c in chapters:
         ch_num = c["chapter"]
         for q in c["questions"]:
             add_q(q, ch_num, "pdf")
-        for q in generated_by_ch.get(ch_num, []):
-            add_q(q, ch_num, "generated")
         chapters_clean.append({
             "chapter": ch_num,
             "title": CHAPTER_TITLES.get(ch_num, f"Chapter {ch_num}"),
             "summary": c["summary"],
         })
 
+    # 3. Solve missing assignment MCQs in batches of 10
+    solved_assignments = solve_assignments(assignments, summaries_blob, existing_assign_map)
+    assign_added = 0
     for q in solved_assignments:
-        add_q(q, 0, "assignment")
+        if add_q(q, 0, "assignment"):
+            assign_added += 1
+    print(f"[assign] total solved={len(solved_assignments)}, newly_added={assign_added}, pool={len(all_questions)}")
+
+    # 4. Top up chapters with fewest questions first until total >= TARGET_MIN_QUESTIONS (1,050+)
+    ch_map = {c["chapter"]: c for c in chapters}
+    max_rounds = 5
+    for rnd in range(1, max_rounds + 1):
+        if len(all_questions) >= TARGET_MIN_QUESTIONS:
+            break
+        needed = TARGET_MIN_QUESTIONS - len(all_questions)
+        ch_counts = {c["chapter"]: sum(1 for q in all_questions if q["chapter"] == c["chapter"]) for c in chapters}
+        ordered_chs = sorted(ch_counts.keys(), key=lambda cn: ch_counts[cn])
+        # Schedule enough 15-Q batches (with buffer for dedup) to finish cleanly in minimal rounds
+        num_batches = min(max((needed + 11) // 12, 4), 16)
+        tasks = []
+        for i in range(num_batches):
+            cn = ordered_chs[i % len(ordered_chs)]
+            batch_no = 1 if (i % 2 == 0) else 2
+            tasks.append((cn, batch_no))
+        print(f"[round {rnd}] pool={len(all_questions)}/{TARGET_MIN_QUESTIONS}, launching {len(tasks)} batches of 15 Qs...")
+
+        round_added = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {}
+            for idx, (ch_num, batch_no) in enumerate(tasks):
+                c = ch_map[ch_num]
+                ch_title = CHAPTER_TITLES.get(ch_num, f"Chapter {ch_num}")
+                existing_for_ch = [q for q in all_questions if q["chapter"] == ch_num]
+                futs[pool.submit(generate_chapter_batch, ch_num, ch_title, c["summary"], existing_for_ch, batch_no, 15)] = (ch_num, batch_no, idx)
+
+            for fut in as_completed(futs):
+                ch_num, batch_no, idx = futs[fut]
+                try:
+                    res = fut.result()
+                    added = sum(1 for q in res if add_q(q, ch_num, "generated"))
+                    round_added += added
+                    print(f"[round {rnd} ch {ch_num} b{batch_no}] got={len(res)} added={added} pool={len(all_questions)}")
+                except Exception as exc:
+                    print(f"[round {rnd} ERROR] ch={ch_num} b={batch_no}: {exc}")
+        if round_added == 0:
+            print(f"[round {rnd}] No new unique questions added, stopping early.")
+            break
 
     # Balance A/B/C/D options and assign sequential IDs
     all_questions = balance_mcq_options(all_questions)
@@ -350,8 +406,7 @@ def main():
     with open("wounds-to-wings.json", "w", encoding="utf-8") as f:
         json.dump(wings_doc, f, ensure_ascii=False, indent=2)
 
-    # 3. Upload wings/wounds-to-wings.json to R2
-    s3 = get_s3()
+    # 5. Upload wings/wounds-to-wings.json to R2
     s3.put_object(
         Bucket=BUCKET,
         Key="wings/wounds-to-wings.json",
@@ -379,12 +434,13 @@ def main():
         removed = 0
         for q in eng_qs:
             s = json.dumps(q).lower()
-            is_lekki = (
+            is_old_novel = (
                 q.get("group") == "novel"
+                or str(q.get("id") or "").startswith("jamb-english-wings-")
                 or (q.get("year") == 2025 and q.get("section") in (10, 20) and "novel" in str(q.get("section_title", "")).lower())
                 or any(t in s for t in ["lekki", "adebepo", "bepo", "stardom", "ibidun gloss", "fafore", "ayesoro"])
             )
-            if is_lekki:
+            if is_old_novel:
                 removed += 1
             else:
                 kept.append(q)
