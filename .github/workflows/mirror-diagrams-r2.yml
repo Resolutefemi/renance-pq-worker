@@ -1,0 +1,52 @@
+name: Mirror Verified SVG Diagrams to R2
+
+on:
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: "Optional domain filter (e.g. biology, chemistry, physics; blank = all)"
+        required: false
+        default: ""
+        type: string
+      limit:
+        description: "Max diagrams to upload this run (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      delay:
+        description: "Seconds between Wikimedia downloads"
+        required: false
+        default: "0.35"
+        type: string
+      dry_run:
+        description: "Preview planned uploads without calling R2"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  mirror-diagrams:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 requests
+
+      - name: Mirror SVGs and update R2 index
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: "renance"
+        run: |
+          ARGS="--delay ${{ github.event.inputs.delay || '0.35' }}"
+          if [ -n "${{ github.event.inputs.domain }}" ]; then ARGS="$ARGS --domain ${{ github.event.inputs.domain }}"; fi
+          if [ "${{ github.event.inputs.limit }}" != "0" ] && [ -n "${{ github.event.inputs.limit }}" ]; then ARGS="$ARGS --limit ${{ github.event.inputs.limit }}"; fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          python3 mirror_diagrams_to_r2.py $ARGS

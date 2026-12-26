@@ -300,25 +300,43 @@ def search_query_svgs(
 
 def main():
     parser = argparse.ArgumentParser(description="Build 1,500-2,000+ Wikimedia SVG diagram taxonomy")
-    parser.add_argument("--target", type=int, default=1800, help="Target total unique diagrams")
-    parser.add_argument("--max-per-query", type=int, default=35, help="Max diagrams per search query")
+    parser.add_argument("--target", type=int, default=2200, help="Target total unique diagrams")
+    parser.add_argument("--max-per-query", type=int, default=25, help="Max diagrams per search query")
+    parser.add_argument("--delay", type=float, default=0.75, help="Seconds to sleep between Wikimedia queries")
+    parser.add_argument("--resume", action="store_true", help="Load existing diagrams_taxonomy.json and append new unique SVGs")
+    parser.add_argument("--skip-existing-queries", action="store_true", help="When resuming, skip queries that already yielded entries")
     parser.add_argument("--include-png", action="store_true", help="Also accept PNG diagrams")
     parser.add_argument("--domains", default="", help="Optional comma-separated domains to crawl")
     parser.add_argument("--out-dir", default=".", help="Output directory for JSON files")
     args = parser.parse_args()
 
+    out_dir = Path(args.out_dir)
+    tax_path = out_dir / "diagrams_taxonomy.json"
     selected = {d.strip() for d in args.domains.split(",") if d.strip()} if args.domains else None
     seen_slugs: set[str] = set()
+    existing_queries: set[str] = set()
     taxonomy: dict[str, dict] = {}
     domain_counts: dict[str, int] = {}
+
+    if args.resume and tax_path.exists():
+        taxonomy = json.loads(tax_path.read_text(encoding="utf-8"))
+        seen_slugs.update(taxonomy.keys())
+        for item in taxonomy.values():
+            d = item.get("domain", "general")
+            domain_counts[d] = domain_counts.get(d, 0) + 1
+            if item.get("query"):
+                existing_queries.add(item["query"])
+        print(f"Resumed {len(taxonomy)} existing entries across {len(existing_queries)} completed queries", flush=True)
 
     for domain, (subjects, queries) in DOMAIN_QUERIES.items():
         if selected and domain not in selected:
             continue
-        domain_counts[domain] = 0
+        domain_counts.setdefault(domain, 0)
         for q in queries:
             if len(taxonomy) >= args.target:
                 break
+            if args.resume and args.skip_existing_queries and q in existing_queries:
+                continue
             remaining = args.target - len(taxonomy)
             limit = min(args.max_per_query, remaining)
             found = search_query_svgs(q, domain, subjects, limit, args.include_png, seen_slugs)
@@ -326,7 +344,7 @@ def main():
                 taxonomy[item["slug"]] = item
                 domain_counts[domain] += 1
             print(f"[{domain:18s}] {q:46s} -> +{len(found):2d} (total={len(taxonomy)})", flush=True)
-            time.sleep(0.25)
+            time.sleep(max(args.delay, 0.1))
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
