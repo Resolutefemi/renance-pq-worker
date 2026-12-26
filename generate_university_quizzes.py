@@ -1,0 +1,255 @@
+import json
+import os
+import random
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import boto3
+import psycopg2
+import requests
+
+META_BASE_URL = "https://api.meta.ai/v1"
+META_MODEL = "muse-ember-1.1"
+META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
+
+R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+R2_AK = os.environ["R2_ACCESS_KEY_ID"]
+R2_SK = os.environ["R2_SECRET_ACCESS_KEY"]
+BUCKET = "renance"
+DB_URL = os.environ["SUPABASE_DATABASE_URL"]
+COURSE_FILTER = os.environ.get("COURSE_FILTER", "").strip().lower()
+DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
+LIMIT = int(os.environ.get("COURSE_LIMIT", "0") or "0")
+
+
+def get_s3():
+    return boto3.client(
+        "s3",
+        endpoint_url=R2_ENDPOINT,
+        aws_access_key_id=R2_AK,
+        aws_secret_access_key=R2_SK,
+        region_name="auto",
+    )
+
+
+def course_quiz_spec(code: str) -> tuple[int, int, int]:
+    """Returns (mcq_count, fill_count, theory_count) for a university course."""
+    c = re.sub(r"\s+", "", (code or "")).upper()
+    if c.startswith("GST") or c.startswith("GNS"):
+        return (15, 5, 0)
+    m = re.search(r"(\d{3})\s*$", c)
+    if m and int(m.group(1)[0]) >= 2:
+        return (15, 0, 5)
+    return (20, 0, 0)
+
+
+def balance_mcq_options(mcqs: list[dict]) -> list[dict]:
+    """Scatter correct answers evenly across A/B/C/D so they never cluster on one letter."""
+    letters = ["A", "B", "C", "D"]
+    targets = [letters[i % 4] for i in range(len(mcqs))]
+    random.shuffle(targets)
+    out = []
+    for idx, q in enumerate(mcqs):
+        opts = q.get("options")
+        ans = str(q.get("answer") or "").strip().upper()
+        if not isinstance(opts, dict) or len(opts) < 2 or ans not in opts:
+            out.append(q)
+            continue
+        target_letter = targets[idx]
+        if target_letter in opts and target_letter != ans:
+            new_opts = dict(opts)
+            new_opts[target_letter], new_opts[ans] = new_opts[ans], new_opts[target_letter]
+            q = dict(q)
+            q["options"] = {k: new_opts[k] for k in letters if k in new_opts}
+            q["answer"] = target_letter
+        out.append(q)
+    return out
+
+
+def extract_json(text: str):
+    text = text.strip()
+    dec = json.JSONDecoder(strict=False)
+    try:
+        obj, _ = dec.raw_decode(text)
+        return obj
+    except Exception:
+        pass
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if m:
+        try:
+            obj, _ = dec.raw_decode(m.group(1).strip())
+            return obj
+        except Exception:
+            pass
+    first = text.find("{")
+    if first != -1:
+        obj, _ = dec.raw_decode(text[first:])
+        return obj
+    raise ValueError("No JSON found")
+
+
+def generate_unit_quiz(api_key: str, course: dict, uid: str, lesson: dict, spec: tuple[int, int, int]) -> tuple[str, dict]:
+    mcq_n, fill_n, theory_n = spec
+    summary = lesson.get("summary") or ""
+    title = lesson.get("title") or uid
+    notes_preview = "\n".join(
+        f"- {n.get('heading', '')}: {str(n.get('body', ''))[:300]}"
+        for n in (lesson.get("notes") or [])[:4]
+        if isinstance(n, dict)
+    )
+
+    parts = [f"- {mcq_n} multiple-choice (`mcq`) questions with 4 options A, B, C, D"]
+    if fill_n > 0:
+        parts.append(f"- {fill_n} fill-in-the-gap (`fill`) questions with `_____` in the stem and concise exact `answer`")
+    if theory_n > 0:
+        parts.append(f"- {theory_n} essay/structured `theory` questions with a complete model `answer` / marking guide")
+    spec_text = "\n".join(parts)
+
+    prompt = f"""You are a Nigerian university examiner writing unit practice questions for:
+Course: {course['code']} - {course['title']}
+Unit: {title}
+Summary: {summary}
+Key Content:
+{notes_preview}
+
+Generate EXACTLY:
+{spec_text}
+
+STRICT RULES:
+1. Scatter the correct `answer` letters evenly across A, B, C, and D (do NOT put most answers on A or B).
+2. Every `mcq` must have `"type": "mcq"`, `"stem"`, `"options": {{"A": "...", "B": "...", "C": "...", "D": "..."}}`, `"answer": "A"|"B"|"C"|"D"`, `"explanation"`.
+3. Every `fill` (if requested) must have `"type": "fill"`, `"stem"` (with `_____`), `"answer"`, `"explanation"`.
+4. Every `theory` (if requested) must have `"type": "theory"`, `"stem"`, `"answer"` (model solution), `"explanation"`.
+
+Output ONLY valid JSON:
+{{
+  "quiz": [ ... ],
+  "theory": [ ... ]
+}}"""
+
+    last_err = None
+    for attempt in range(3):
+        key = META_KEYS[(META_KEYS.index(api_key) + attempt) % len(META_KEYS)]
+        try:
+            resp = requests.post(
+                f"{META_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": META_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 16384,
+                    "temperature": 0.4,
+                    "reasoning_effort": "low",
+                },
+                timeout=120,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"].get("content") or ""
+            parsed = extract_json(content)
+            raw_quiz = parsed.get("quiz") or []
+            raw_theory = parsed.get("theory") or []
+
+            mcqs = [q for q in raw_quiz if isinstance(q, dict) and q.get("type", "mcq") != "fill"]
+            fills = [q for q in raw_quiz if isinstance(q, dict) and q.get("type") == "fill"]
+            mcqs = balance_mcq_options(mcqs)
+            combined_quiz = mcqs + fills
+
+            if len(combined_quiz) >= max(5, (mcq_n + fill_n) // 2):
+                return uid, {"quiz": combined_quiz, "theory": raw_theory}
+            raise RuntimeError(f"Insufficient quiz items ({len(combined_quiz)})")
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Failed quiz {uid}: {last_err}")
+
+
+def load_ready_university_packs():
+    with psycopg2.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT cp.course_id, cp.code, cp.title, cp.r2_key
+                FROM learn.course_packs cp
+                WHERE cp.course_id NOT LIKE 'SEC-%'
+                  AND cp.status = 'ready'
+                  AND cp.r2_key <> ''
+                ORDER BY cp.updated_at DESC, cp.code ASC;
+            """)
+            rows = cur.fetchall()
+    out = []
+    seen_keys = set()
+    for cid, code, title, r2_key in rows:
+        if r2_key in seen_keys:
+            continue
+        if COURSE_FILTER and COURSE_FILTER not in (code or "").lower() and COURSE_FILTER not in (title or "").lower():
+            continue
+        seen_keys.add(r2_key)
+        out.append({"course_id": cid, "code": code, "title": title, "r2_key": r2_key})
+    return out
+
+
+def main():
+    s3 = get_s3()
+    packs = load_ready_university_packs()
+    print(f"Checking {len(packs)} ready university packs (DRY_RUN={DRY_RUN}, LIMIT={LIMIT})...", flush=True)
+
+    processed = 0
+    for c_idx, meta in enumerate(packs, 1):
+        if LIMIT > 0 and processed >= LIMIT:
+            break
+        try:
+            raw = s3.get_object(Bucket=BUCKET, Key=meta["r2_key"])["Body"].read()
+            pack = json.loads(raw)
+        except Exception:
+            continue
+        lessons = pack.get("lessons") or {}
+        if not isinstance(lessons, dict) or not lessons:
+            continue
+
+        spec = course_quiz_spec(meta["code"])
+        _, _, want_theory = spec
+
+        pending_units = []
+        for uid, rec in lessons.items():
+            if not isinstance(rec, dict):
+                continue
+            has_q = bool(rec.get("quiz") or rec.get("mcqs"))
+            has_t = bool(rec.get("theory"))
+            if not has_q or (want_theory > 0 and not has_t):
+                pending_units.append((uid, rec))
+
+        if not pending_units:
+            continue
+
+        processed += 1
+        print(f"[{processed}] {meta['code']} ({meta['title']}): {len(pending_units)}/{len(lessons)} units need quiz (spec mcq={spec[0]}, fill={spec[1]}, theory={spec[2]})", flush=True)
+        if DRY_RUN or not META_KEYS:
+            continue
+
+        t0 = time.time()
+        failed = []
+        with ThreadPoolExecutor(max_workers=max(6, len(META_KEYS) * 4)) as pool:
+            futs = {
+                pool.submit(generate_unit_quiz, META_KEYS[i % len(META_KEYS)], meta, uid, rec, spec): uid
+                for i, (uid, rec) in enumerate(pending_units)
+            }
+            for fut in as_completed(futs):
+                uid = futs[fut]
+                try:
+                    u_id, qres = fut.result()
+                    lessons[u_id]["quiz"] = qres["quiz"]
+                    if qres["theory"]:
+                        lessons[u_id]["theory"] = qres["theory"]
+                except Exception as e:
+                    failed.append((uid, str(e)))
+
+        if failed:
+            print(f"  WARN {len(failed)} failed units for {meta['code']}: {failed[:3]}", flush=True)
+
+        body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        s3.put_object(Bucket=BUCKET, Key=meta["r2_key"], Body=body, ContentType="application/json")
+        print(f"  -> Updated {meta['r2_key']} in {time.time()-t0:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
