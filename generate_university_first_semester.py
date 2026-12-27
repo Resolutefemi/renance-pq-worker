@@ -1,6 +1,8 @@
+import itertools
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -76,6 +78,20 @@ def is_clean_title(title: str) -> bool:
     return True
 
 
+ALLOWED_LEVELS = {"100 level", "200 level", "300 level", "400 level", "500 level"}
+
+
+def is_allowed_level(level: str, code: str) -> bool:
+    """Strictly allow 100L-500L undergraduate courses; never 600L/700L+ postgraduate."""
+    lvl = (level or "").strip().lower()
+    if lvl not in ALLOWED_LEVELS:
+        return False
+    m = re.search(r"(\d{3})\s*$", (code or "").strip())
+    if m and int(m.group(1)) >= 600:
+        return False
+    return True
+
+
 def is_first_semester_code(code: str) -> bool:
     """Nigerian university convention: odd trailing digit in course code = 1st semester (e.g. MTH 101, PHY 103)."""
     m = re.search(r"(\d{3})\s*$", (code or "").strip())
@@ -100,7 +116,7 @@ def load_pending_first_semester_courses():
                 SELECT c.course_id, c.code, c.title, c.level, COALESCE(c.dept_id, '')
                 FROM learn.courses c
                 WHERE c.course_id NOT LIKE 'SEC-%'
-                  AND LOWER(COALESCE(c.body, 'tertiary')) = 'tertiary'
+                  AND c.level IN ('100 Level', '200 Level', '300 Level', '400 Level', '500 Level')
                   AND NOT EXISTS (
                       SELECT 1 FROM learn.course_packs cp
                       WHERE cp.course_id = c.course_id AND cp.status = 'ready'
@@ -109,9 +125,11 @@ def load_pending_first_semester_courses():
             """)
             rows = cur.fetchall()
 
-            courses = []
+            candidates = []
             seen_codes = set()
             for cid, code, title, level, dept_id in rows:
+                if not is_allowed_level(level, code):
+                    continue
                 if not matches_semester(code):
                     continue
                 if not is_clean_title(title):
@@ -123,25 +141,35 @@ def load_pending_first_semester_courses():
                     continue
                 if norm_code:
                     seen_codes.add(norm_code)
+                candidates.append((cid, code, title, level, dept_id))
+
+            cids = [c[0] for c in candidates]
+            sec_by_course: dict[str, dict] = {}
+            units_by_course: dict[str, list] = {}
+            if cids:
+                cur.execute(
+                    "SELECT course_id, section, title FROM learn.course_sections WHERE course_id = ANY(%s) ORDER BY course_id, section;",
+                    (cids,),
+                )
+                for cid, sec, stitle in cur.fetchall():
+                    sec_by_course.setdefault(cid, {})[sec] = stitle
 
                 cur.execute(
-                    "SELECT section, title FROM learn.course_sections WHERE course_id = %s ORDER BY section;",
-                    (cid,),
+                    "SELECT course_id, unit_id, section, title FROM learn.units WHERE course_id = ANY(%s) ORDER BY course_id, section, seq;",
+                    (cids,),
                 )
-                sec_map = {s: t for s, t in cur.fetchall()}
-                cur.execute(
-                    "SELECT unit_id, section, title FROM learn.units WHERE course_id = %s ORDER BY section, seq;",
-                    (cid,),
-                )
-                units = [
-                    {
+                for cid, uid, sec, utitle in cur.fetchall():
+                    sec_map = sec_by_course.get(cid, {})
+                    units_by_course.setdefault(cid, []).append({
                         "unit_id": uid,
                         "section": sec,
                         "section_title": sec_map.get(sec, f"Section {sec}"),
                         "title": utitle,
-                    }
-                    for uid, sec, utitle in cur.fetchall()
-                ]
+                    })
+
+            courses = []
+            for cid, code, title, level, dept_id in candidates:
+                units = units_by_course.get(cid)
                 if units:
                     courses.append({
                         "course_id": cid,
