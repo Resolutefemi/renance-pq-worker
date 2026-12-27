@@ -208,6 +208,79 @@ def extract_json(text: str):
     raise ValueError("No JSON found")
 
 
+_KEY_COUNTER = itertools.count()
+_NORM_LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
+_DB_CONN = None
+_TLS = threading.local()
+
+COURSE_CONCURRENCY = max(1, int(os.environ.get("COURSE_CONCURRENCY", "3") or "3"))
+PER_KEY_CONCURRENCY = max(1, int(os.environ.get("PER_KEY_CONCURRENCY", "5") or "5"))
+UNIT_BATCH_SIZE = max(1, int(os.environ.get("UNIT_BATCH_SIZE", "3") or "3"))
+_KEY_SEMS: dict[str, threading.Semaphore] = {}
+
+
+def _init_key_sems():
+    if not _KEY_SEMS:
+        for k in META_KEYS:
+            _KEY_SEMS[k] = threading.Semaphore(PER_KEY_CONCURRENCY)
+
+
+def _get_session() -> requests.Session:
+    sess = getattr(_TLS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _TLS.session = sess
+    return sess
+
+
+def _get_db_conn():
+    global _DB_CONN
+    if _DB_CONN is None or _DB_CONN.closed != 0:
+        _DB_CONN = psycopg2.connect(DB_URL)
+        _DB_CONN.autocommit = True
+    return _DB_CONN
+
+
+def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120) -> str:
+    _init_key_sems()
+    sess = _get_session()
+    start_idx = META_KEYS.index(start_key) if start_key in META_KEYS else 0
+    last_err = None
+    for attempt in range(3):
+        key = META_KEYS[(start_idx + attempt) % len(META_KEYS)]
+        sem = _KEY_SEMS[key]
+        with sem:
+            try:
+                resp = sess.post(
+                    f"{META_BASE_URL}/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "model": META_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": max_tokens,
+                        "temperature": 0.4,
+                        "reasoning_effort": "low",
+                    },
+                    timeout=timeout,
+                )
+                if resp.status_code == 429:
+                    retry_after = resp.headers.get("Retry-After")
+                    wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5 * (attempt + 1)
+                    time.sleep(min(wait, 20.0))
+                    last_err = RuntimeError("HTTP 429 rate limited")
+                    continue
+                resp.raise_for_status()
+                return resp.json()["choices"][0]["message"].get("content") or ""
+            except Exception as e:
+                last_err = e
+                time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Meta API failed: {last_err}")
+
+
 def generate_unit_note(api_key: str, course: dict, unit: dict) -> tuple[str, dict]:
     prompt = f"""You are a Nigerian university textbook author writing a clear, rigorous, student-friendly lecture note for undergraduates on:
 Course: {course['code']} - {course['title']}
@@ -233,42 +306,88 @@ Output ONLY valid JSON:
   "source": "study_pack"
 }}"""
 
-    last_err = None
-    for attempt in range(3):
-        key = META_KEYS[(META_KEYS.index(api_key) + attempt) % len(META_KEYS)]
+    content = _meta_chat(api_key, prompt, max_tokens=6144, timeout=120)
+    parsed = extract_json(content)
+    if parsed.get("notes") and len(parsed["notes"]) >= 3:
+        parsed["topic_id"] = unit["unit_id"]
+        parsed["source"] = "study_pack"
+        return unit["unit_id"], parsed
+    raise RuntimeError(f"Failed unit {unit['unit_id']}: insufficient notes")
+
+
+def generate_unit_batch(api_key: str, course: dict, units: list[dict]) -> tuple[dict[str, dict], list[tuple[str, str]]]:
+    if len(units) == 1:
         try:
-            resp = requests.post(
-                f"{META_BASE_URL}/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": META_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 16384,
-                    "temperature": 0.4,
-                    "reasoning_effort": "low",
-                },
-                timeout=120,
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"].get("content") or ""
-            parsed = extract_json(content)
-            if parsed.get("notes") and len(parsed["notes"]) >= 3:
-                parsed["topic_id"] = unit["unit_id"]
-                parsed["source"] = "study_pack"
-                return unit["unit_id"], parsed
-            raise RuntimeError("Insufficient notes")
+            uid, rec = generate_unit_note(api_key, course, units[0])
+            return {uid: rec}, []
         except Exception as e:
-            last_err = e
-            time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Failed unit {unit['unit_id']}: {last_err}")
+            return {}, [(units[0]["unit_id"], str(e))]
 
+    topics_block = "\n".join(
+        f"- topic_id: `{u['unit_id']}` | Section: {u['section_title']} | Topic: {u['title']}"
+        for u in units
+    )
+    prompt = f"""You are a Nigerian university textbook author writing clear, rigorous, student-friendly undergraduate lecture notes for:
+Course: {course['code']} - {course['title']}
 
-_KEY_COUNTER = itertools.count()
-_NORM_LOCK = threading.Lock()
-COURSE_CONCURRENCY = max(1, int(os.environ.get("COURSE_CONCURRENCY", "3") or "3"))
+Generate complete lecture notes for ALL {len(units)} topics below in one JSON object:
+{topics_block}
+
+STRICT RULES for EACH topic:
+1. Write at **university undergraduate level** — defining every technical term, symbol, and theorem immediately.
+2. Jump straight into teaching (NO meta-filler).
+3. **Bold all key terms and definitions**, use generous spacing (`\\n\\n`), and use **Note:** inline for reminders.
+4. Quantitative topics: **2–3 fully worked examples** with step-by-step derivations and units.
+5. Conceptual topics: real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`; use `[[DIAGRAM: short keywords]]` only if needed).
+6. Each topic must have **at least 3 sections** in `notes` and **5 items** in `key_points`.
+
+Output ONLY valid JSON:
+{{
+  "units": [
+    {{
+      "topic_id": "<exact topic_id from above>",
+      "title": "Natural lecture title",
+      "summary": "2-3 sentence clear overview",
+      "notes": [{{"heading": "Natural section heading", "body": "..."}}],
+      "key_points": ["...", "...", "...", "...", "..."],
+      "source": "study_pack"
+    }}
+  ]
+}}"""
+
+    results: dict[str, dict] = {}
+    failed: list[tuple[str, str]] = []
+    expected_ids = {u["unit_id"] for u in units}
+    try:
+        content = _meta_chat(api_key, prompt, max_tokens=12288, timeout=150)
+        parsed = extract_json(content)
+        items = parsed.get("units") if isinstance(parsed, dict) else None
+        if isinstance(items, list):
+            for rec in items:
+                if not isinstance(rec, dict):
+                    continue
+                tid = str(rec.get("topic_id") or "").strip()
+                if tid in expected_ids and rec.get("notes") and len(rec["notes"]) >= 3:
+                    rec["topic_id"] = tid
+                    rec["source"] = "study_pack"
+                    results[tid] = rec
+    except Exception:
+        pass
+
+    # Fallback: individually retry any unit missing from the batch response
+    for u in units:
+        if u["unit_id"] in results:
+            continue
+        try:
+            uid, rec = generate_unit_note(META_KEYS[next(_KEY_COUNTER) % len(META_KEYS)], course, u)
+            results[uid] = rec
+        except Exception as e:
+            failed.append((u["unit_id"], str(e)))
+    return results, failed
 
 
 def upload_and_sync(s3, course: dict, lessons_map: dict, existing_norm: dict[str, str]):
+    global _DB_CONN
     cid = course["course_id"]
     title = course["title"]
     clean_code = re.sub(r"\s+", "", course["code"]).upper()
@@ -287,48 +406,65 @@ def upload_and_sync(s3, course: dict, lessons_map: dict, existing_norm: dict[str
     body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     s3.put_object(Bucket=BUCKET, Key=r2_key, Body=body, ContentType="application/json")
     words = sum(len(n.get("body", "").split()) for l in lessons_map.values() for n in (l.get("notes") or []))
-    with psycopg2.connect(DB_URL) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO learn.course_packs (course_id, code, title, r2_key, status, units, words, mcqs, theory, note, generated_at, updated_at)
-                VALUES (%s, %s, %s, %s, 'ready', %s, %s, 0, 0, 'muse-ember-1.1 university notes', NOW(), NOW())
-                ON CONFLICT (course_id) DO UPDATE SET
-                    r2_key = EXCLUDED.r2_key,
-                    status = 'ready',
-                    units = EXCLUDED.units,
-                    words = EXCLUDED.words,
-                    note = EXCLUDED.note,
-                    updated_at = NOW();
-                """,
-                (cid, course["code"], title, r2_key, len(lessons_map), words),
-            )
-            conn.commit()
+    sql = """
+        INSERT INTO learn.course_packs (course_id, code, title, r2_key, status, units, words, mcqs, theory, note, generated_at, updated_at)
+        VALUES (%s, %s, %s, %s, 'ready', %s, %s, 0, 0, 'muse-ember-1.1 university notes', NOW(), NOW())
+        ON CONFLICT (course_id) DO UPDATE SET
+            r2_key = EXCLUDED.r2_key,
+            status = 'ready',
+            units = EXCLUDED.units,
+            words = EXCLUDED.words,
+            note = EXCLUDED.note,
+            updated_at = NOW();
+    """
+    params = (cid, course["code"], title, r2_key, len(lessons_map), words)
+    with _DB_LOCK:
+        for attempt in range(2):
+            try:
+                conn = _get_db_conn()
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
+                break
+            except psycopg2.Error:
+                _DB_CONN = None
+                if attempt == 1:
+                    raise
 
 
 def process_course(c_idx: int, total: int, course: dict, existing_norm: dict[str, str]):
     s3 = get_s3()
     t0 = time.time()
-    lessons_map = {}
-    failed = []
-    unit_workers = max(4, min(len(course["units"]), max(4, len(META_KEYS) * 2)))
-    with ThreadPoolExecutor(max_workers=unit_workers) as pool:
-        futs = {
+    lessons_map: dict[str, dict] = {}
+    failed: list[tuple[str, str]] = []
+
+    # Group units by section into batches of UNIT_BATCH_SIZE (3 by default)
+    by_sec: dict[object, list[dict]] = {}
+    for u in course["units"]:
+        by_sec.setdefault(u["section"], []).append(u)
+    batches: list[list[dict]] = []
+    for sec_units in by_sec.values():
+        for i in range(0, len(sec_units), UNIT_BATCH_SIZE):
+            batches.append(sec_units[i : i + UNIT_BATCH_SIZE])
+
+    batch_workers = max(2, min(len(batches), max(2, len(META_KEYS) * 2)))
+    with ThreadPoolExecutor(max_workers=batch_workers) as pool:
+        futs = [
             pool.submit(
-                generate_unit_note,
+                generate_unit_batch,
                 META_KEYS[next(_KEY_COUNTER) % len(META_KEYS)],
                 course,
-                u,
-            ): u["unit_id"]
-            for u in course["units"]
-        }
+                batch,
+            )
+            for batch in batches
+        ]
         for fut in as_completed(futs):
-            uid = futs[fut]
             try:
-                u_id, rec = fut.result()
-                lessons_map[u_id] = rec
+                res, errs = fut.result()
+                lessons_map.update(res)
+                failed.extend(errs)
             except Exception as e:
-                failed.append((uid, str(e)))
+                failed.append(("batch", str(e)))
+
     if failed:
         print(f"[{c_idx}/{total}] {course['code']} WARN {len(failed)} failed units: {failed[:3]}", flush=True)
     ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"] if u["unit_id"] in lessons_map}
