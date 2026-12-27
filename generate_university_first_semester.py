@@ -196,26 +196,33 @@ def load_pending_first_semester_courses():
     return courses
 
 
+def _repair_json(s: str) -> str:
+    # Escape stray backslashes (e.g. LaTeX \frac, \alpha, \text) not forming valid JSON escapes.
+    s = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', s)
+    # Remove trailing commas before closing } or ].
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
 def extract_json(text: str):
     text = text.strip()
     dec = json.JSONDecoder(strict=False)
-    try:
-        obj, _ = dec.raw_decode(text)
-        return obj
-    except Exception:
-        pass
+    candidates = [text]
     m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if m:
-        try:
-            obj, _ = dec.raw_decode(m.group(1).strip())
-            return obj
-        except Exception:
-            pass
+        candidates.insert(0, m.group(1).strip())
     first = text.find("{")
     if first != -1:
-        obj, _ = dec.raw_decode(text[first:])
-        return obj
-    raise ValueError("No JSON found")
+        candidates.append(text[first:])
+    last_err = None
+    for cand in candidates:
+        for variant in (cand, _repair_json(cand)):
+            try:
+                obj, _ = dec.raw_decode(variant)
+                return obj
+            except Exception as e:
+                last_err = e
+    raise last_err or ValueError("No JSON found")
 
 
 _KEY_COUNTER = itertools.count()
@@ -460,7 +467,18 @@ def upload_and_sync(s3, course: dict, lessons_map: dict, existing_norm: dict[str
     }
     body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     s3.put_object(Bucket=BUCKET, Key=r2_key, Body=body, ContentType="application/json")
-    words = sum(len(n.get("body", "").split()) for l in lessons_map.values() for n in (l.get("notes") or []))
+    words = 0
+    for l in lessons_map.values():
+        if not isinstance(l, dict):
+            continue
+        for n in (l.get("notes") or []):
+            if isinstance(n, dict):
+                b = n.get("body", "")
+                if isinstance(b, list):
+                    b = " ".join(str(x) for x in b)
+                words += len(str(b).split())
+            elif isinstance(n, str):
+                words += len(n.split())
     sql = """
         INSERT INTO learn.course_packs (course_id, code, title, r2_key, status, units, words, mcqs, theory, note, generated_at, updated_at)
         VALUES (%s, %s, %s, %s, 'ready', %s, %s, 0, 0, 'muse-ember-1.1 university notes', NOW(), NOW())

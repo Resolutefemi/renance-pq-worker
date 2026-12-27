@@ -106,26 +106,31 @@ def balance_mcq_options(mcqs: list[dict]) -> list[dict]:
     return out
 
 
+def _repair_json(s: str) -> str:
+    s = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', s)
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
 def extract_json(text: str):
     text = text.strip()
     dec = json.JSONDecoder(strict=False)
-    try:
-        obj, _ = dec.raw_decode(text)
-        return obj
-    except Exception:
-        pass
+    candidates = [text]
     m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if m:
-        try:
-            obj, _ = dec.raw_decode(m.group(1).strip())
-            return obj
-        except Exception:
-            pass
+        candidates.insert(0, m.group(1).strip())
     first = text.find("{")
     if first != -1:
-        obj, _ = dec.raw_decode(text[first:])
-        return obj
-    raise ValueError("No JSON found")
+        candidates.append(text[first:])
+    last_err = None
+    for cand in candidates:
+        for variant in (cand, _repair_json(cand)):
+            try:
+                obj, _ = dec.raw_decode(variant)
+                return obj
+            except Exception as e:
+                last_err = e
+    raise last_err or ValueError("No JSON found")
 
 
 def generate_unit_quiz(api_key: str, course: dict, uid: str, lesson: dict, spec: tuple[int, int, int]) -> tuple[str, dict]:
