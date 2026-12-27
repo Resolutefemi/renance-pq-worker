@@ -235,14 +235,20 @@ Output ONLY valid JSON:
     raise RuntimeError(f"Failed unit {unit['unit_id']}: {last_err}")
 
 
+_KEY_COUNTER = itertools.count()
+_NORM_LOCK = threading.Lock()
+COURSE_CONCURRENCY = max(1, int(os.environ.get("COURSE_CONCURRENCY", "3") or "3"))
+
+
 def upload_and_sync(s3, course: dict, lessons_map: dict, existing_norm: dict[str, str]):
     cid = course["course_id"]
     title = course["title"]
     clean_code = re.sub(r"\s+", "", course["code"]).upper()
     nk = norm_title_key(title)
-    r2_key = existing_norm.get(nk) or f"courses/{title}.json"
-    if nk and nk not in existing_norm:
-        existing_norm[nk] = r2_key
+    with _NORM_LOCK:
+        r2_key = existing_norm.get(nk) or f"courses/{title}.json"
+        if nk and nk not in existing_norm:
+            existing_norm[nk] = r2_key
     pack = {
         "v": 1,
         "course_id": cid,
@@ -272,9 +278,46 @@ def upload_and_sync(s3, course: dict, lessons_map: dict, existing_norm: dict[str
             conn.commit()
 
 
+def process_course(c_idx: int, total: int, course: dict, existing_norm: dict[str, str]):
+    s3 = get_s3()
+    t0 = time.time()
+    lessons_map = {}
+    failed = []
+    unit_workers = max(4, min(len(course["units"]), max(4, len(META_KEYS) * 2)))
+    with ThreadPoolExecutor(max_workers=unit_workers) as pool:
+        futs = {
+            pool.submit(
+                generate_unit_note,
+                META_KEYS[next(_KEY_COUNTER) % len(META_KEYS)],
+                course,
+                u,
+            ): u["unit_id"]
+            for u in course["units"]
+        }
+        for fut in as_completed(futs):
+            uid = futs[fut]
+            try:
+                u_id, rec = fut.result()
+                lessons_map[u_id] = rec
+            except Exception as e:
+                failed.append((uid, str(e)))
+    if failed:
+        print(f"[{c_idx}/{total}] {course['code']} WARN {len(failed)} failed units: {failed[:3]}", flush=True)
+    ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"] if u["unit_id"] in lessons_map}
+    if ordered:
+        upload_and_sync(s3, course, ordered, existing_norm)
+        print(
+            f"[{c_idx}/{total}] {course['code']} ({course['title']}) -> R2 ready ({len(ordered)}/{len(course['units'])}) in {time.time()-t0:.1f}s",
+            flush=True,
+        )
+
+
 def main():
     courses = load_pending_first_semester_courses()
-    print(f"Found {len(courses)} ungenerated {SEMESTER}-semester university courses (DRY_RUN={DRY_RUN}, OFFSET={OFFSET}, LIMIT={LIMIT}).", flush=True)
+    print(
+        f"Found {len(courses)} ungenerated {SEMESTER}-semester university courses (DRY_RUN={DRY_RUN}, OFFSET={OFFSET}, LIMIT={LIMIT}, CONCURRENCY={COURSE_CONCURRENCY}).",
+        flush=True,
+    )
     for i, c in enumerate(courses[:50], 1):
         print(f"  [{i}] {c['code']} - {c['title']} ({len(c['units'])} units)", flush=True)
     if DRY_RUN or not courses or not META_KEYS:
@@ -282,28 +325,16 @@ def main():
 
     s3 = get_s3()
     existing_norm = load_existing_r2_course_keys(s3)
-    for c_idx, course in enumerate(courses, 1):
-        t0 = time.time()
-        lessons_map = {}
-        failed = []
-        with ThreadPoolExecutor(max_workers=max(6, len(META_KEYS) * 4)) as pool:
-            futs = {
-                pool.submit(generate_unit_note, META_KEYS[i % len(META_KEYS)], course, u): u["unit_id"]
-                for i, u in enumerate(course["units"])
-            }
-            for fut in as_completed(futs):
-                uid = futs[fut]
-                try:
-                    u_id, rec = fut.result()
-                    lessons_map[u_id] = rec
-                except Exception as e:
-                    failed.append((uid, str(e)))
-        if failed:
-            print(f"[{c_idx}/{len(courses)}] {course['code']} WARN {len(failed)} failed units: {failed[:3]}", flush=True)
-        ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"] if u["unit_id"] in lessons_map}
-        if ordered:
-            upload_and_sync(s3, course, ordered, existing_norm)
-            print(f"[{c_idx}/{len(courses)}] {course['code']} ({course['title']}) -> R2 ready ({len(ordered)}/{len(course['units'])}) in {time.time()-t0:.1f}s", flush=True)
+    with ThreadPoolExecutor(max_workers=COURSE_CONCURRENCY) as course_pool:
+        futs = [
+            course_pool.submit(process_course, c_idx, len(courses), course, existing_norm)
+            for c_idx, course in enumerate(courses, 1)
+        ]
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception as e:
+                print(f"ERROR course worker: {e}", flush=True)
 
 
 if __name__ == "__main__":
