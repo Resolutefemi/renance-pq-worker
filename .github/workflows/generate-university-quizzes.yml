@@ -1,6 +1,9 @@
 name: Generate University Unit Quizzes (100L/200L+/GST-GNS)
 
 on:
+  schedule:
+    # Auto-backfill MCQs & theory for newly generated courses (offset 5h after notes)
+    - cron: "0 7,19 * * *"
   workflow_dispatch:
     inputs:
       course_filter:
@@ -11,7 +14,7 @@ on:
       course_limit:
         description: "Max courses to process per run (0 = all)"
         required: false
-        default: "0"
+        default: "400"
         type: string
       course_offset:
         description: "Starting offset for parallel sharding (0 = start)"
@@ -51,8 +54,8 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           COURSE_FILTER: ${{ github.event.inputs.course_filter }}
-          COURSE_LIMIT: ${{ github.event.inputs.course_limit }}
-          COURSE_OFFSET: ${{ github.event.inputs.course_offset }}
-          ONLY_ZERO_MCQS: ${{ github.event.inputs.only_zero_mcqs }}
-          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          COURSE_LIMIT: ${{ github.event.inputs.course_limit || '400' }}
+          COURSE_OFFSET: ${{ github.event.inputs.course_offset || '0' }}
+          ONLY_ZERO_MCQS: ${{ github.event.inputs.only_zero_mcqs || 'true' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: python3 generate_university_quizzes.py

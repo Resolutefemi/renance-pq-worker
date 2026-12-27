@@ -1,6 +1,9 @@
 name: Generate University 1st Semester Notes
 
 on:
+  schedule:
+    # Continuous daily generation (2x per day, 400 courses per run, 100L-500L only)
+    - cron: "0 2,14 * * *"
   workflow_dispatch:
     inputs:
       course_filter:
@@ -11,7 +14,7 @@ on:
       course_limit:
         description: "Optional max courses to generate per run (0 = all)"
         required: false
-        default: "0"
+        default: "400"
         type: string
       course_offset:
         description: "Optional starting course offset for parallel sharding (0 = start)"
@@ -21,7 +24,7 @@ on:
       semester:
         description: "Semester filter: 1st, 2nd, or all"
         required: false
-        default: "1st"
+        default: "all"
         type: string
       dry_run:
         description: "List ungenerated university courses without generating"
@@ -51,8 +54,8 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           COURSE_FILTER: ${{ github.event.inputs.course_filter }}
-          COURSE_LIMIT: ${{ github.event.inputs.course_limit }}
-          COURSE_OFFSET: ${{ github.event.inputs.course_offset }}
-          SEMESTER: ${{ github.event.inputs.semester }}
-          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          COURSE_LIMIT: ${{ github.event.inputs.course_limit || '400' }}
+          COURSE_OFFSET: ${{ github.event.inputs.course_offset || '0' }}
+          SEMESTER: ${{ github.event.inputs.semester || 'all' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: python3 generate_university_first_semester.py
