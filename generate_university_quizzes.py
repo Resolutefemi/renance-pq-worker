@@ -165,6 +165,7 @@ STRICT RULES:
 2. Every `mcq` must have `"type": "mcq"`, `"stem"`, `"options": {{"A": "...", "B": "...", "C": "...", "D": "..."}}`, `"answer": "A"|"B"|"C"|"D"`, `"explanation"`.
 3. Every `fill` (if requested) must have `"type": "fill"`, `"stem"` (with `_____`), `"answer"`, `"explanation"`.
 4. Every `theory` (if requested) must have `"type": "theory"`, `"stem"`, `"answer"` (model solution), `"explanation"`.
+5. NEVER use em-dashes or en-dashes in prose; use commas, colons, or periods instead (keep math minus signs inside formulas untouched).
 
 Output ONLY valid JSON:
 {{

@@ -353,8 +353,9 @@ STRICT RULES:
 1. Write at **university undergraduate level** — clear, structured, defining every technical term, symbol, and theorem immediately.
 2. Jump straight into teaching (NO meta-filler like "This unit develops..." or "In this lesson...").
 3. **Bold all key terms and definitions**, use generous spacing (`\\n\\n`), and use **Note:** inline for important reminders.
-4. For quantitative/calculation topics: include **2–3 fully worked examples** with step-by-step derivations and units.
+4. For quantitative/calculation topics: include **2-3 fully worked examples** with step-by-step derivations and units.
 5. For conceptual topics: include real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`; if a labeled diagram genuinely clarifies a concept, insert `[[DIAGRAM: short keywords]]`).
+6. NEVER use em-dashes (—) or en-dashes (–) in prose; use commas, colons, or periods instead (keep math minus signs inside formulas untouched).
 
 Output ONLY valid JSON:
 {{
