@@ -13,8 +13,18 @@ on:
         required: false
         default: "0"
         type: string
+      course_offset:
+        description: "Optional starting course offset for parallel sharding (0 = start)"
+        required: false
+        default: "0"
+        type: string
+      semester:
+        description: "Semester filter: 1st, 2nd, or all"
+        required: false
+        default: "1st"
+        type: string
       dry_run:
-        description: "List ungenerated 1st-semester courses without generating"
+        description: "List ungenerated university courses without generating"
         required: false
         default: false
         type: boolean
@@ -33,7 +43,7 @@ jobs:
       - name: Install dependencies
         run: pip install boto3 psycopg2-binary requests
 
-      - name: Generate ungenerated 1st-semester university notes
+      - name: Generate ungenerated university notes
         env:
           META_API_KEYS: ${{ secrets.META_API_KEYS }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -42,5 +52,7 @@ jobs:
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           COURSE_FILTER: ${{ github.event.inputs.course_filter }}
           COURSE_LIMIT: ${{ github.event.inputs.course_limit }}
+          COURSE_OFFSET: ${{ github.event.inputs.course_offset }}
+          SEMESTER: ${{ github.event.inputs.semester }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: python3 generate_university_first_semester.py

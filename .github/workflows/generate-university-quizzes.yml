@@ -13,6 +13,16 @@ on:
         required: false
         default: "0"
         type: string
+      course_offset:
+        description: "Starting offset for parallel sharding (0 = start)"
+        required: false
+        default: "0"
+        type: string
+      only_zero_mcqs:
+        description: "Only inspect packs where DB mcqs = 0 (fast resume)"
+        required: false
+        default: true
+        type: boolean
       dry_run:
         description: "List courses needing quizzes without generating"
         required: false
@@ -42,5 +52,7 @@ jobs:
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           COURSE_FILTER: ${{ github.event.inputs.course_filter }}
           COURSE_LIMIT: ${{ github.event.inputs.course_limit }}
+          COURSE_OFFSET: ${{ github.event.inputs.course_offset }}
+          ONLY_ZERO_MCQS: ${{ github.event.inputs.only_zero_mcqs }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: python3 generate_university_quizzes.py

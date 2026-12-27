@@ -165,16 +165,21 @@ Output ONLY valid JSON:
 
 
 def load_ready_university_packs():
+    offset = int(os.environ.get("COURSE_OFFSET", "0") or "0")
+    only_zero = os.environ.get("ONLY_ZERO_MCQS", "true").strip().lower() not in ("0", "false", "no")
     with psycopg2.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("""
+            sql = """
                 SELECT cp.course_id, cp.code, cp.title, cp.r2_key
                 FROM learn.course_packs cp
                 WHERE cp.course_id NOT LIKE 'SEC-%'
                   AND cp.status = 'ready'
                   AND cp.r2_key <> ''
-                ORDER BY cp.updated_at DESC, cp.code ASC;
-            """)
+            """
+            if only_zero:
+                sql += " AND COALESCE(cp.mcqs, 0) = 0"
+            sql += " ORDER BY cp.updated_at DESC, cp.code ASC;"
+            cur.execute(sql)
             rows = cur.fetchall()
     out = []
     seen_keys = set()
@@ -185,7 +190,31 @@ def load_ready_university_packs():
             continue
         seen_keys.add(r2_key)
         out.append({"course_id": cid, "code": code, "title": title, "r2_key": r2_key})
+    if offset > 0:
+        out = out[offset:]
+    if LIMIT > 0:
+        out = out[:LIMIT]
     return out
+
+
+def sync_pack_quiz_counts(r2_key: str, lessons: dict):
+    total_mcqs = sum(len(rec.get("quiz") or rec.get("mcqs") or []) for rec in lessons.values() if isinstance(rec, dict))
+    total_theory = sum(
+        len(rec.get("theory_questions") or rec.get("theory") or [])
+        for rec in lessons.values()
+        if isinstance(rec, dict)
+    )
+    with psycopg2.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE learn.course_packs
+                SET mcqs = %s, theory = %s, updated_at = NOW()
+                WHERE r2_key = %s;
+                """,
+                (total_mcqs, total_theory, r2_key),
+            )
+            conn.commit()
 
 
 def main():
@@ -195,8 +224,6 @@ def main():
 
     processed = 0
     for c_idx, meta in enumerate(packs, 1):
-        if LIMIT > 0 and processed >= LIMIT:
-            break
         try:
             raw = s3.get_object(Bucket=BUCKET, Key=meta["r2_key"])["Body"].read()
             pack = json.loads(raw)
@@ -214,15 +241,21 @@ def main():
             if not isinstance(rec, dict):
                 continue
             has_q = bool(rec.get("quiz") or rec.get("mcqs"))
-            has_t = bool(rec.get("theory"))
+            has_t = bool(rec.get("theory_questions") or rec.get("theory"))
             if not has_q or (want_theory > 0 and not has_t):
                 pending_units.append((uid, rec))
 
         if not pending_units:
+            # Pack already has quizzes in R2 — backfill DB counts so future runs skip it instantly.
+            if not DRY_RUN:
+                try:
+                    sync_pack_quiz_counts(meta["r2_key"], lessons)
+                except Exception:
+                    pass
             continue
 
         processed += 1
-        print(f"[{processed}] {meta['code']} ({meta['title']}): {len(pending_units)}/{len(lessons)} units need quiz (spec mcq={spec[0]}, fill={spec[1]}, theory={spec[2]})", flush=True)
+        print(f"[{processed}/{len(packs)}] {meta['code']} ({meta['title']}): {len(pending_units)}/{len(lessons)} units need quiz (spec mcq={spec[0]}, fill={spec[1]}, theory={spec[2]})", flush=True)
         if DRY_RUN or not META_KEYS:
             continue
 
@@ -239,6 +272,7 @@ def main():
                     u_id, qres = fut.result()
                     lessons[u_id]["quiz"] = qres["quiz"]
                     if qres["theory"]:
+                        lessons[u_id]["theory_questions"] = qres["theory"]
                         lessons[u_id]["theory"] = qres["theory"]
                 except Exception as e:
                     failed.append((uid, str(e)))
@@ -248,7 +282,8 @@ def main():
 
         body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         s3.put_object(Bucket=BUCKET, Key=meta["r2_key"], Body=body, ContentType="application/json")
-        print(f"  -> Updated {meta['r2_key']} in {time.time()-t0:.1f}s", flush=True)
+        sync_pack_quiz_counts(meta["r2_key"], lessons)
+        print(f"  -> Updated {meta['r2_key']} + DB counts in {time.time()-t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

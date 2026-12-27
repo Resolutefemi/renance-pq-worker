@@ -20,6 +20,8 @@ DB_URL = os.environ["SUPABASE_DATABASE_URL"]
 COURSE_FILTER = os.environ.get("COURSE_FILTER", "").strip().lower()
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
 LIMIT = int(os.environ.get("COURSE_LIMIT", "0") or "0")
+OFFSET = int(os.environ.get("COURSE_OFFSET", "0") or "0")
+SEMESTER = os.environ.get("SEMESTER", "1st").strip().lower() or "1st"
 
 
 def get_s3():
@@ -30,6 +32,26 @@ def get_s3():
         aws_secret_access_key=R2_SK,
         region_name="auto",
     )
+
+
+def norm_title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
+
+
+def load_existing_r2_course_keys(s3) -> dict[str, str]:
+    """Map normalized course title -> existing R2 key to prevent case/hyphen duplicates."""
+    existing = {}
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=BUCKET, Prefix="courses/"):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(".json"):
+                continue
+            name = key[len("courses/"):-len(".json")]
+            nk = norm_title_key(name)
+            if nk and nk not in existing:
+                existing[nk] = key
+    return existing
 
 
 JUNK_TITLE_RE = re.compile(
@@ -62,6 +84,15 @@ def is_first_semester_code(code: str) -> bool:
     return int(m.group(1)[-1]) % 2 == 1
 
 
+def matches_semester(code: str) -> bool:
+    if SEMESTER in ("all", "both", "*"):
+        return True
+    if SEMESTER in ("2", "2nd", "second"):
+        m = re.search(r"(\d{3})\s*$", (code or "").strip())
+        return bool(m) and int(m.group(1)[-1]) % 2 == 0
+    return is_first_semester_code(code)
+
+
 def load_pending_first_semester_courses():
     with psycopg2.connect(DB_URL) as conn:
         with conn.cursor() as cur:
@@ -81,7 +112,7 @@ def load_pending_first_semester_courses():
             courses = []
             seen_codes = set()
             for cid, code, title, level, dept_id in rows:
-                if not is_first_semester_code(code):
+                if not matches_semester(code):
                     continue
                 if not is_clean_title(title):
                     continue
@@ -120,8 +151,10 @@ def load_pending_first_semester_courses():
                         "dept_id": dept_id,
                         "units": units,
                     })
-                if LIMIT > 0 and len(courses) >= LIMIT:
-                    break
+    if OFFSET > 0:
+        courses = courses[OFFSET:]
+    if LIMIT > 0:
+        courses = courses[:LIMIT]
     return courses
 
 
@@ -158,7 +191,7 @@ STRICT RULES:
 2. Jump straight into teaching (NO meta-filler like "This unit develops..." or "In this lesson...").
 3. **Bold all key terms and definitions**, use generous spacing (`\\n\\n`), and use **Note:** inline for important reminders.
 4. For quantitative/calculation topics: include **2–3 fully worked examples** with step-by-step derivations and units.
-5. For conceptual topics: include real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`).
+5. For conceptual topics: include real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`; if a labeled diagram genuinely clarifies a concept, insert `[[DIAGRAM: short keywords]]`).
 
 Output ONLY valid JSON:
 {{
@@ -202,11 +235,14 @@ Output ONLY valid JSON:
     raise RuntimeError(f"Failed unit {unit['unit_id']}: {last_err}")
 
 
-def upload_and_sync(s3, course: dict, lessons_map: dict):
+def upload_and_sync(s3, course: dict, lessons_map: dict, existing_norm: dict[str, str]):
     cid = course["course_id"]
     title = course["title"]
     clean_code = re.sub(r"\s+", "", course["code"]).upper()
-    r2_key = f"courses/{title}.json"
+    nk = norm_title_key(title)
+    r2_key = existing_norm.get(nk) or f"courses/{title}.json"
+    if nk and nk not in existing_norm:
+        existing_norm[nk] = r2_key
     pack = {
         "v": 1,
         "course_id": cid,
@@ -222,7 +258,7 @@ def upload_and_sync(s3, course: dict, lessons_map: dict):
             cur.execute(
                 """
                 INSERT INTO learn.course_packs (course_id, code, title, r2_key, status, units, words, mcqs, theory, note, generated_at, updated_at)
-                VALUES (%s, %s, %s, %s, 'ready', %s, %s, 0, 0, 'muse-ember-1.1 university 1st semester notes', NOW(), NOW())
+                VALUES (%s, %s, %s, %s, 'ready', %s, %s, 0, 0, 'muse-ember-1.1 university notes', NOW(), NOW())
                 ON CONFLICT (course_id) DO UPDATE SET
                     r2_key = EXCLUDED.r2_key,
                     status = 'ready',
@@ -238,13 +274,14 @@ def upload_and_sync(s3, course: dict, lessons_map: dict):
 
 def main():
     courses = load_pending_first_semester_courses()
-    print(f"Found {len(courses)} ungenerated 1st-semester university courses (DRY_RUN={DRY_RUN}, LIMIT={LIMIT}).", flush=True)
+    print(f"Found {len(courses)} ungenerated {SEMESTER}-semester university courses (DRY_RUN={DRY_RUN}, OFFSET={OFFSET}, LIMIT={LIMIT}).", flush=True)
     for i, c in enumerate(courses[:50], 1):
         print(f"  [{i}] {c['code']} - {c['title']} ({len(c['units'])} units)", flush=True)
     if DRY_RUN or not courses or not META_KEYS:
         return
 
     s3 = get_s3()
+    existing_norm = load_existing_r2_course_keys(s3)
     for c_idx, course in enumerate(courses, 1):
         t0 = time.time()
         lessons_map = {}
@@ -265,7 +302,7 @@ def main():
             print(f"[{c_idx}/{len(courses)}] {course['code']} WARN {len(failed)} failed units: {failed[:3]}", flush=True)
         ordered = {u["unit_id"]: lessons_map[u["unit_id"]] for u in course["units"] if u["unit_id"] in lessons_map}
         if ordered:
-            upload_and_sync(s3, course, ordered)
+            upload_and_sync(s3, course, ordered, existing_norm)
             print(f"[{c_idx}/{len(courses)}] {course['code']} ({course['title']}) -> R2 ready ({len(ordered)}/{len(course['units'])}) in {time.time()-t0:.1f}s", flush=True)
 
 
