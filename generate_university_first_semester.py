@@ -10,9 +10,19 @@ import boto3
 import psycopg2
 import requests
 
+NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
+NVIDIA_PRIMARY_MODEL = os.environ.get("NVIDIA_PRIMARY_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+NVIDIA_FALLBACK_MODEL = os.environ.get("NVIDIA_FALLBACK_MODEL", "qwen/qwen4-35b-a3b")
+NVIDIA_KEYS = [k.strip() for k in os.environ.get("NVIDIA_API_KEYS", "").split(",") if k.strip()]
+
 META_BASE_URL = "https://api.meta.ai/v1"
 META_MODEL = "muse-ember-1.1"
 META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
+
+# Prefer NVIDIA NIM when NVIDIA_API_KEYS are configured; otherwise fall back to Meta.
+USE_NVIDIA = bool(NVIDIA_KEYS)
+ACTIVE_KEYS = NVIDIA_KEYS if USE_NVIDIA else META_KEYS
+MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key (safe under 40 RPM)
 
 R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
 R2_AK = os.environ["R2_ACCESS_KEY_ID"]
@@ -220,10 +230,28 @@ UNIT_BATCH_SIZE = max(1, int(os.environ.get("UNIT_BATCH_SIZE", "3") or "3"))
 _KEY_SEMS: dict[str, threading.Semaphore] = {}
 
 
+_DEAD_KEYS: set[str] = set()
+_DEAD_LOCK = threading.Lock()
+_KEY_RATE_LOCKS: dict[str, threading.Lock] = {}
+_KEY_LAST_CALL: dict[str, float] = {}
+
+
 def _init_key_sems():
     if not _KEY_SEMS:
-        for k in META_KEYS:
+        for k in ACTIVE_KEYS:
             _KEY_SEMS[k] = threading.Semaphore(PER_KEY_CONCURRENCY)
+            _KEY_RATE_LOCKS[k] = threading.Lock()
+
+
+def _pace_key(key: str):
+    lock = _KEY_RATE_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        now = time.monotonic()
+        last = _KEY_LAST_CALL.get(key, 0.0)
+        wait = MIN_KEY_INTERVAL - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+        _KEY_LAST_CALL[key] = time.monotonic()
 
 
 def _get_session() -> requests.Session:
@@ -247,26 +275,52 @@ def _get_db_conn():
 
 def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120) -> str:
     _init_key_sems()
+    if not ACTIVE_KEYS:
+        raise RuntimeError("No API keys configured")
     sess = _get_session()
-    start_idx = META_KEYS.index(start_key) if start_key in META_KEYS else 0
+    start_idx = ACTIVE_KEYS.index(start_key) if start_key in ACTIVE_KEYS else 0
     last_err = None
-    for attempt in range(3):
-        key = META_KEYS[(start_idx + attempt) % len(META_KEYS)]
+    attempts = min(4, max(3, len(ACTIVE_KEYS)))
+    for attempt in range(attempts):
+        with _DEAD_LOCK:
+            live = [k for k in ACTIVE_KEYS if k not in _DEAD_KEYS]
+        if not live:
+            raise RuntimeError("All API keys exhausted (401/402 circuit-breaker tripped)")
+        key = live[(start_idx + attempt) % len(live)]
         sem = _KEY_SEMS[key]
         with sem:
+            _pace_key(key)
+            if USE_NVIDIA:
+                url = f"{NVIDIA_BASE_URL}/chat/completions"
+                model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.4,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+            else:
+                url = f"{META_BASE_URL}/chat/completions"
+                payload = {
+                    "model": META_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.4,
+                    "reasoning_effort": "low",
+                }
             try:
                 resp = sess.post(
-                    f"{META_BASE_URL}/chat/completions",
+                    url,
                     headers={"Authorization": f"Bearer {key}"},
-                    json={
-                        "model": META_MODEL,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": max_tokens,
-                        "temperature": 0.4,
-                        "reasoning_effort": "low",
-                    },
+                    json=payload,
                     timeout=timeout,
                 )
+                if resp.status_code in (401, 402):
+                    with _DEAD_LOCK:
+                        _DEAD_KEYS.add(key)
+                    last_err = RuntimeError(f"HTTP {resp.status_code} key disabled")
+                    continue
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("Retry-After")
                     wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5 * (attempt + 1)
@@ -278,7 +332,8 @@ def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120)
             except Exception as e:
                 last_err = e
                 time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Meta API failed: {last_err}")
+    provider = "NVIDIA" if USE_NVIDIA else "Meta"
+    raise RuntimeError(f"{provider} API failed: {last_err}")
 
 
 def generate_unit_note(api_key: str, course: dict, unit: dict) -> tuple[str, dict]:
@@ -379,7 +434,7 @@ Output ONLY valid JSON:
         if u["unit_id"] in results:
             continue
         try:
-            uid, rec = generate_unit_note(META_KEYS[next(_KEY_COUNTER) % len(META_KEYS)], course, u)
+            uid, rec = generate_unit_note(ACTIVE_KEYS[next(_KEY_COUNTER) % len(ACTIVE_KEYS)], course, u)
             results[uid] = rec
         except Exception as e:
             failed.append((u["unit_id"], str(e)))
@@ -446,12 +501,12 @@ def process_course(c_idx: int, total: int, course: dict, existing_norm: dict[str
         for i in range(0, len(sec_units), UNIT_BATCH_SIZE):
             batches.append(sec_units[i : i + UNIT_BATCH_SIZE])
 
-    batch_workers = max(2, min(len(batches), max(2, len(META_KEYS) * 2)))
+    batch_workers = max(2, min(len(batches), max(2, len(ACTIVE_KEYS) * 2)))
     with ThreadPoolExecutor(max_workers=batch_workers) as pool:
         futs = [
             pool.submit(
                 generate_unit_batch,
-                META_KEYS[next(_KEY_COUNTER) % len(META_KEYS)],
+                ACTIVE_KEYS[next(_KEY_COUNTER) % len(ACTIVE_KEYS)],
                 course,
                 batch,
             )
@@ -484,7 +539,7 @@ def main():
     )
     for i, c in enumerate(courses[:50], 1):
         print(f"  [{i}] {c['code']} - {c['title']} ({len(c['units'])} units)", flush=True)
-    if DRY_RUN or not courses or not META_KEYS:
+    if DRY_RUN or not courses or not ACTIVE_KEYS:
         return
 
     s3 = get_s3()

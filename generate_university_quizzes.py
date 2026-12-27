@@ -9,9 +9,26 @@ import boto3
 import psycopg2
 import requests
 
+import itertools
+import threading
+
+NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
+NVIDIA_PRIMARY_MODEL = os.environ.get("NVIDIA_PRIMARY_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+NVIDIA_FALLBACK_MODEL = os.environ.get("NVIDIA_FALLBACK_MODEL", "qwen/qwen4-35b-a3b")
+NVIDIA_KEYS = [k.strip() for k in os.environ.get("NVIDIA_API_KEYS", "").split(",") if k.strip()]
+
 META_BASE_URL = "https://api.meta.ai/v1"
 META_MODEL = "muse-ember-1.1"
 META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
+
+USE_NVIDIA = bool(NVIDIA_KEYS)
+ACTIVE_KEYS = NVIDIA_KEYS if USE_NVIDIA else META_KEYS
+MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key (safe under 40 RPM)
+_DEAD_KEYS: set[str] = set()
+_DEAD_LOCK = threading.Lock()
+_KEY_RATE_LOCKS: dict[str, threading.Lock] = {}
+_KEY_LAST_CALL: dict[str, float] = {}
+_TLS = threading.local()
 
 R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
 R2_AK = os.environ["R2_ACCESS_KEY_ID"]
@@ -21,6 +38,28 @@ DB_URL = os.environ["SUPABASE_DATABASE_URL"]
 COURSE_FILTER = os.environ.get("COURSE_FILTER", "").strip().lower()
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
 LIMIT = int(os.environ.get("COURSE_LIMIT", "0") or "0")
+
+
+def _get_session() -> requests.Session:
+    sess = getattr(_TLS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _TLS.session = sess
+    return sess
+
+
+def _pace_key(key: str):
+    lock = _KEY_RATE_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        now = time.monotonic()
+        last = _KEY_LAST_CALL.get(key, 0.0)
+        wait = MIN_KEY_INTERVAL - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+        _KEY_LAST_CALL[key] = time.monotonic()
 
 
 def get_s3():
@@ -129,21 +168,52 @@ Output ONLY valid JSON:
 }}"""
 
     last_err = None
-    for attempt in range(3):
-        key = META_KEYS[(META_KEYS.index(api_key) + attempt) % len(META_KEYS)]
+    sess = _get_session()
+    start_idx = ACTIVE_KEYS.index(api_key) if api_key in ACTIVE_KEYS else 0
+    for attempt in range(4):
+        with _DEAD_LOCK:
+            live = [k for k in ACTIVE_KEYS if k not in _DEAD_KEYS]
+        if not live:
+            raise RuntimeError("All API keys exhausted (401/402 circuit-breaker tripped)")
+        key = live[(start_idx + attempt) % len(live)]
+        _pace_key(key)
+        if USE_NVIDIA:
+            url = f"{NVIDIA_BASE_URL}/chat/completions"
+            model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 16384,
+                "temperature": 0.4,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+        else:
+            url = f"{META_BASE_URL}/chat/completions"
+            payload = {
+                "model": META_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 16384,
+                "temperature": 0.4,
+                "reasoning_effort": "low",
+            }
         try:
-            resp = requests.post(
-                f"{META_BASE_URL}/chat/completions",
+            resp = sess.post(
+                url,
                 headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": META_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 16384,
-                    "temperature": 0.4,
-                    "reasoning_effort": "low",
-                },
+                json=payload,
                 timeout=120,
             )
+            if resp.status_code in (401, 402):
+                with _DEAD_LOCK:
+                    _DEAD_KEYS.add(key)
+                last_err = RuntimeError(f"HTTP {resp.status_code} key disabled")
+                continue
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After")
+                wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5 * (attempt + 1)
+                time.sleep(min(wait, 20.0))
+                last_err = RuntimeError("HTTP 429 rate limited")
+                continue
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"].get("content") or ""
             parsed = extract_json(content)
@@ -256,14 +326,14 @@ def main():
 
         processed += 1
         print(f"[{processed}/{len(packs)}] {meta['code']} ({meta['title']}): {len(pending_units)}/{len(lessons)} units need quiz (spec mcq={spec[0]}, fill={spec[1]}, theory={spec[2]})", flush=True)
-        if DRY_RUN or not META_KEYS:
+        if DRY_RUN or not ACTIVE_KEYS:
             continue
 
         t0 = time.time()
         failed = []
-        with ThreadPoolExecutor(max_workers=max(6, len(META_KEYS) * 4)) as pool:
+        with ThreadPoolExecutor(max_workers=max(6, len(ACTIVE_KEYS) * 4)) as pool:
             futs = {
-                pool.submit(generate_unit_quiz, META_KEYS[i % len(META_KEYS)], meta, uid, rec, spec): uid
+                pool.submit(generate_unit_quiz, ACTIVE_KEYS[i % len(ACTIVE_KEYS)], meta, uid, rec, spec): uid
                 for i, (uid, rec) in enumerate(pending_units)
             }
             for fut in as_completed(futs):
