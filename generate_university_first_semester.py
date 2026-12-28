@@ -10,6 +10,11 @@ import boto3
 import psycopg2
 import requests
 
+INFERDEX_BASE_URL = os.environ.get("INFERDEX_BASE_URL", "https://inferdex.dev/v1").rstrip("/")
+INFERDEX_PRIMARY_MODEL = os.environ.get("INFERDEX_PRIMARY_MODEL", "inferdex/muse-ember-1.1:free")
+INFERDEX_FALLBACK_MODEL = os.environ.get("INFERDEX_FALLBACK_MODEL", "inferdex/muse-ember-1.1")
+INFERDEX_KEYS = [k.strip() for k in os.environ.get("INFERDEX_API_KEYS", "").split(",") if k.strip()]
+
 NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 NVIDIA_PRIMARY_MODEL = os.environ.get("NVIDIA_PRIMARY_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 NVIDIA_FALLBACK_MODEL = os.environ.get("NVIDIA_FALLBACK_MODEL", "qwen/qwen4-35b-a3b")
@@ -19,10 +24,11 @@ META_BASE_URL = "https://api.meta.ai/v1"
 META_MODEL = "muse-ember-1.1"
 META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
 
-# Prefer NVIDIA NIM when NVIDIA_API_KEYS are configured; otherwise fall back to Meta.
-USE_NVIDIA = bool(NVIDIA_KEYS)
-ACTIVE_KEYS = NVIDIA_KEYS if USE_NVIDIA else META_KEYS
-MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key (safe under 40 RPM)
+# Provider priority: Inferdex (muse-ember-1.1:free ~196 tok/s) -> NVIDIA NIM -> Meta
+USE_INFERDEX = bool(INFERDEX_KEYS)
+USE_NVIDIA = (not USE_INFERDEX) and bool(NVIDIA_KEYS)
+ACTIVE_KEYS = INFERDEX_KEYS if USE_INFERDEX else (NVIDIA_KEYS if USE_NVIDIA else META_KEYS)
+MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key
 
 R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
 R2_AK = os.environ["R2_ACCESS_KEY_ID"]
@@ -297,7 +303,17 @@ def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120)
         sem = _KEY_SEMS[key]
         with sem:
             _pace_key(key)
-            if USE_NVIDIA:
+            if USE_INFERDEX:
+                url = f"{INFERDEX_BASE_URL}/chat/completions"
+                model = INFERDEX_PRIMARY_MODEL if attempt == 0 else INFERDEX_FALLBACK_MODEL
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.4,
+                    "reasoning_effort": "low",
+                }
+            elif USE_NVIDIA:
                 url = f"{NVIDIA_BASE_URL}/chat/completions"
                 model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
                 payload = {

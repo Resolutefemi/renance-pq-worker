@@ -12,6 +12,11 @@ import requests
 import itertools
 import threading
 
+INFERDEX_BASE_URL = os.environ.get("INFERDEX_BASE_URL", "https://inferdex.dev/v1").rstrip("/")
+INFERDEX_PRIMARY_MODEL = os.environ.get("INFERDEX_PRIMARY_MODEL", "inferdex/muse-ember-1.1:free")
+INFERDEX_FALLBACK_MODEL = os.environ.get("INFERDEX_FALLBACK_MODEL", "inferdex/muse-ember-1.1")
+INFERDEX_KEYS = [k.strip() for k in os.environ.get("INFERDEX_API_KEYS", "").split(",") if k.strip()]
+
 NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 NVIDIA_PRIMARY_MODEL = os.environ.get("NVIDIA_PRIMARY_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 NVIDIA_FALLBACK_MODEL = os.environ.get("NVIDIA_FALLBACK_MODEL", "qwen/qwen4-35b-a3b")
@@ -21,9 +26,10 @@ META_BASE_URL = "https://api.meta.ai/v1"
 META_MODEL = "muse-ember-1.1"
 META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
 
-USE_NVIDIA = bool(NVIDIA_KEYS)
-ACTIVE_KEYS = NVIDIA_KEYS if USE_NVIDIA else META_KEYS
-MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key (safe under 40 RPM)
+USE_INFERDEX = bool(INFERDEX_KEYS)
+USE_NVIDIA = (not USE_INFERDEX) and bool(NVIDIA_KEYS)
+ACTIVE_KEYS = INFERDEX_KEYS if USE_INFERDEX else (NVIDIA_KEYS if USE_NVIDIA else META_KEYS)
+MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key
 _DEAD_KEYS: set[str] = set()
 _DEAD_LOCK = threading.Lock()
 _KEY_RATE_LOCKS: dict[str, threading.Lock] = {}
@@ -183,7 +189,17 @@ Output ONLY valid JSON:
             raise RuntimeError("All API keys exhausted (401/402 circuit-breaker tripped)")
         key = live[(start_idx + attempt) % len(live)]
         _pace_key(key)
-        if USE_NVIDIA:
+        if USE_INFERDEX:
+            url = f"{INFERDEX_BASE_URL}/chat/completions"
+            model = INFERDEX_PRIMARY_MODEL if attempt == 0 else INFERDEX_FALLBACK_MODEL
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 16384,
+                "temperature": 0.4,
+                "reasoning_effort": "low",
+            }
+        elif USE_NVIDIA:
             url = f"{NVIDIA_BASE_URL}/chat/completions"
             model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
             payload = {

@@ -48,6 +48,7 @@ jobs:
 
       - name: Generate ungenerated university notes
         env:
+          INFERDEX_API_KEYS: ${{ secrets.INFERDEX_API_KEYS }}
           NVIDIA_API_KEYS: ${{ secrets.NVIDIA_API_KEYS }}
           META_API_KEYS: ${{ secrets.META_API_KEYS }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
