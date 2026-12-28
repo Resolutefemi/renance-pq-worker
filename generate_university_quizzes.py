@@ -41,7 +41,7 @@ def _build_key_pool() -> list[tuple[str, str]]:
 
 # Combined pool: Inferdex (muse-ember-1.1) + NVIDIA NIM interleaved; Meta only if both are empty.
 KEY_POOL: list[tuple[str, str]] = _build_key_pool()
-MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key
+MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "2.2") or "2.2")  # ~27 RPM/key
 _DEAD_KEYS: set[tuple[str, str]] = set()
 _DEAD_LOCK = threading.Lock()
 _KEY_RATE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
@@ -126,6 +126,7 @@ def balance_mcq_options(mcqs: list[dict]) -> list[dict]:
 
 def _repair_json(s: str) -> str:
     s = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', s)
+    s = re.sub(r'\\u(?![0-9a-fA-F]{4})', r'\\\\u', s)
     s = re.sub(r",\s*([}\]])", r"\1", s)
     return s
 
@@ -194,7 +195,7 @@ Output ONLY valid JSON:
     last_err = None
     sess = _get_session()
     start_idx = KEY_POOL.index(api_entry) if api_entry in KEY_POOL else 0
-    attempts = min(6, max(4, len(KEY_POOL)))
+    attempts = min(10, max(6, len(KEY_POOL)))
     for attempt in range(attempts):
         with _DEAD_LOCK:
             live = [e for e in KEY_POOL if e not in _DEAD_KEYS]
@@ -205,7 +206,7 @@ Output ONLY valid JSON:
         _pace_key(entry)
         if provider == "inferdex":
             url = f"{INFERDEX_BASE_URL}/chat/completions"
-            model = INFERDEX_PRIMARY_MODEL if attempt == 0 else INFERDEX_FALLBACK_MODEL
+            model = INFERDEX_PRIMARY_MODEL if attempt < 2 else INFERDEX_FALLBACK_MODEL
             payload = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
@@ -215,7 +216,7 @@ Output ONLY valid JSON:
             }
         elif provider == "nvidia":
             url = f"{NVIDIA_BASE_URL}/chat/completions"
-            model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
+            model = NVIDIA_PRIMARY_MODEL if attempt < 2 else NVIDIA_FALLBACK_MODEL
             payload = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
@@ -246,8 +247,8 @@ Output ONLY valid JSON:
                 continue
             if resp.status_code == 429:
                 retry_after = resp.headers.get("Retry-After")
-                wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5 * (attempt + 1)
-                time.sleep(min(wait, 20.0))
+                wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else min(60.0, 3.0 * (1.5 ** attempt))
+                time.sleep(min(wait, 60.0))
                 last_err = RuntimeError(f"{provider} HTTP 429 rate limited")
                 continue
             resp.raise_for_status()
@@ -374,7 +375,8 @@ def main():
 
         t0 = time.time()
         failed = []
-        with ThreadPoolExecutor(max_workers=max(6, len(KEY_POOL) * 4)) as pool:
+        workers = max(1, len(KEY_POOL))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
                 pool.submit(generate_unit_quiz, KEY_POOL[i % len(KEY_POOL)], meta, uid, rec, spec): uid
                 for i, (uid, rec) in enumerate(pending_units)
@@ -383,6 +385,22 @@ def main():
                 uid = futs[fut]
                 try:
                     u_id, qres = fut.result()
+                    lessons[u_id]["quiz"] = qres["quiz"]
+                    if qres["theory"]:
+                        lessons[u_id]["theory_questions"] = qres["theory"]
+                        lessons[u_id]["theory"] = qres["theory"]
+                except Exception as e:
+                    failed.append((uid, str(e)))
+
+        # Second pass: retry any failed unit so we never silently skip missing quiz units
+        if failed:
+            retry_ids = [uid for uid, _ in failed]
+            print(f"  Retrying {len(retry_ids)} failed quiz units for {meta['code']} (pass 2)...", flush=True)
+            time.sleep(3.0)
+            failed = []
+            for i, uid in enumerate(retry_ids):
+                try:
+                    u_id, qres = generate_unit_quiz(KEY_POOL[i % len(KEY_POOL)], meta, uid, lessons[uid], spec)
                     lessons[u_id]["quiz"] = qres["quiz"]
                     if qres["theory"]:
                         lessons[u_id]["theory_questions"] = qres["theory"]

@@ -26,6 +26,11 @@ on:
         required: false
         default: "all"
         type: string
+      gap_fill_only:
+        description: "Fill ONLY missing note units in existing partial ready packs"
+        required: false
+        default: false
+        type: boolean
       dry_run:
         description: "List ungenerated university courses without generating"
         required: false
@@ -59,5 +64,6 @@ jobs:
           COURSE_LIMIT: ${{ github.event.inputs.course_limit || '400' }}
           COURSE_OFFSET: ${{ github.event.inputs.course_offset || '0' }}
           SEMESTER: ${{ github.event.inputs.semester || 'all' }}
+          GAP_FILL_ONLY: ${{ github.event.inputs.gap_fill_only || 'false' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: python3 generate_university_first_semester.py
