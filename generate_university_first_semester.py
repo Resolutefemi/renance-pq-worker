@@ -24,10 +24,21 @@ META_BASE_URL = "https://api.meta.ai/v1"
 META_MODEL = "muse-ember-1.1"
 META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
 
-# Provider priority: Inferdex (muse-ember-1.1:free ~196 tok/s) -> NVIDIA NIM -> Meta
-USE_INFERDEX = bool(INFERDEX_KEYS)
-USE_NVIDIA = (not USE_INFERDEX) and bool(NVIDIA_KEYS)
-ACTIVE_KEYS = INFERDEX_KEYS if USE_INFERDEX else (NVIDIA_KEYS if USE_NVIDIA else META_KEYS)
+def _build_key_pool() -> list[tuple[str, str]]:
+    """Combine Inferdex and NVIDIA keys (interleaved) into one pool; fall back to Meta only if both are empty."""
+    pool: list[tuple[str, str]] = []
+    if INFERDEX_KEYS or NVIDIA_KEYS:
+        for i_k, n_k in itertools.zip_longest(INFERDEX_KEYS, NVIDIA_KEYS):
+            if i_k:
+                pool.append(("inferdex", i_k))
+            if n_k:
+                pool.append(("nvidia", n_k))
+        return pool
+    return [("meta", k) for k in META_KEYS]
+
+
+# Combined pool: Inferdex (muse-ember-1.1) + NVIDIA NIM interleaved; Meta only if both are empty.
+KEY_POOL: list[tuple[str, str]] = _build_key_pool()
 MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key
 
 R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
@@ -240,31 +251,31 @@ _TLS = threading.local()
 COURSE_CONCURRENCY = max(1, int(os.environ.get("COURSE_CONCURRENCY", "3") or "3"))
 PER_KEY_CONCURRENCY = max(1, int(os.environ.get("PER_KEY_CONCURRENCY", "5") or "5"))
 UNIT_BATCH_SIZE = max(1, int(os.environ.get("UNIT_BATCH_SIZE", "3") or "3"))
-_KEY_SEMS: dict[str, threading.Semaphore] = {}
+_KEY_SEMS: dict[tuple[str, str], threading.Semaphore] = {}
 
 
-_DEAD_KEYS: set[str] = set()
+_DEAD_KEYS: set[tuple[str, str]] = set()
 _DEAD_LOCK = threading.Lock()
-_KEY_RATE_LOCKS: dict[str, threading.Lock] = {}
-_KEY_LAST_CALL: dict[str, float] = {}
+_KEY_RATE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_KEY_LAST_CALL: dict[tuple[str, str], float] = {}
 
 
 def _init_key_sems():
     if not _KEY_SEMS:
-        for k in ACTIVE_KEYS:
-            _KEY_SEMS[k] = threading.Semaphore(PER_KEY_CONCURRENCY)
-            _KEY_RATE_LOCKS[k] = threading.Lock()
+        for entry in KEY_POOL:
+            _KEY_SEMS[entry] = threading.Semaphore(PER_KEY_CONCURRENCY)
+            _KEY_RATE_LOCKS[entry] = threading.Lock()
 
 
-def _pace_key(key: str):
-    lock = _KEY_RATE_LOCKS.setdefault(key, threading.Lock())
+def _pace_key(entry: tuple[str, str]):
+    lock = _KEY_RATE_LOCKS.setdefault(entry, threading.Lock())
     with lock:
         now = time.monotonic()
-        last = _KEY_LAST_CALL.get(key, 0.0)
+        last = _KEY_LAST_CALL.get(entry, 0.0)
         wait = MIN_KEY_INTERVAL - (now - last)
         if wait > 0:
             time.sleep(wait)
-        _KEY_LAST_CALL[key] = time.monotonic()
+        _KEY_LAST_CALL[entry] = time.monotonic()
 
 
 def _get_session() -> requests.Session:
@@ -286,24 +297,25 @@ def _get_db_conn():
     return _DB_CONN
 
 
-def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120) -> str:
+def _meta_chat(start_entry: tuple[str, str], prompt: str, max_tokens: int, timeout: int = 120) -> str:
     _init_key_sems()
-    if not ACTIVE_KEYS:
+    if not KEY_POOL:
         raise RuntimeError("No API keys configured")
     sess = _get_session()
-    start_idx = ACTIVE_KEYS.index(start_key) if start_key in ACTIVE_KEYS else 0
+    start_idx = KEY_POOL.index(start_entry) if start_entry in KEY_POOL else 0
     last_err = None
-    attempts = min(4, max(3, len(ACTIVE_KEYS)))
+    attempts = min(6, max(4, len(KEY_POOL)))
     for attempt in range(attempts):
         with _DEAD_LOCK:
-            live = [k for k in ACTIVE_KEYS if k not in _DEAD_KEYS]
+            live = [e for e in KEY_POOL if e not in _DEAD_KEYS]
         if not live:
             raise RuntimeError("All API keys exhausted (401/402 circuit-breaker tripped)")
-        key = live[(start_idx + attempt) % len(live)]
-        sem = _KEY_SEMS[key]
+        entry = live[(start_idx + attempt) % len(live)]
+        provider, key = entry
+        sem = _KEY_SEMS[entry]
         with sem:
-            _pace_key(key)
-            if USE_INFERDEX:
+            _pace_key(entry)
+            if provider == "inferdex":
                 url = f"{INFERDEX_BASE_URL}/chat/completions"
                 model = INFERDEX_PRIMARY_MODEL if attempt == 0 else INFERDEX_FALLBACK_MODEL
                 payload = {
@@ -313,7 +325,7 @@ def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120)
                     "temperature": 0.4,
                     "reasoning_effort": "low",
                 }
-            elif USE_NVIDIA:
+            elif provider == "nvidia":
                 url = f"{NVIDIA_BASE_URL}/chat/completions"
                 model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
                 payload = {
@@ -341,37 +353,36 @@ def _meta_chat(start_key: str, prompt: str, max_tokens: int, timeout: int = 120)
                 )
                 if resp.status_code in (401, 402):
                     with _DEAD_LOCK:
-                        _DEAD_KEYS.add(key)
-                    last_err = RuntimeError(f"HTTP {resp.status_code} key disabled")
+                        _DEAD_KEYS.add(entry)
+                    last_err = RuntimeError(f"{provider} HTTP {resp.status_code} key disabled")
                     continue
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("Retry-After")
                     wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5 * (attempt + 1)
                     time.sleep(min(wait, 20.0))
-                    last_err = RuntimeError("HTTP 429 rate limited")
+                    last_err = RuntimeError(f"{provider} HTTP 429 rate limited")
                     continue
                 resp.raise_for_status()
                 return resp.json()["choices"][0]["message"].get("content") or ""
             except Exception as e:
                 last_err = e
                 time.sleep(1.5 * (attempt + 1))
-    provider = "NVIDIA" if USE_NVIDIA else "Meta"
-    raise RuntimeError(f"{provider} API failed: {last_err}")
+    raise RuntimeError(f"Combined API pool failed: {last_err}")
 
 
-def generate_unit_note(api_key: str, course: dict, unit: dict) -> tuple[str, dict]:
+def generate_unit_note(api_entry: tuple[str, str], course: dict, unit: dict) -> tuple[str, dict]:
     prompt = f"""You are a Nigerian university textbook author writing a clear, rigorous, student-friendly lecture note for undergraduates on:
 Course: {course['code']} - {course['title']}
 Section: {unit['section_title']}
 Topic: {unit['title']}
 
 STRICT RULES:
-1. Write at **university undergraduate level** — clear, structured, defining every technical term, symbol, and theorem immediately.
+1. Write at **university undergraduate level**, clear, structured, defining every technical term, symbol, and theorem immediately.
 2. Jump straight into teaching (NO meta-filler like "This unit develops..." or "In this lesson...").
 3. **Bold all key terms and definitions**, use generous spacing (`\\n\\n`), and use **Note:** inline for important reminders.
 4. For quantitative/calculation topics: include **2-3 fully worked examples** with step-by-step derivations and units.
 5. For conceptual topics: include real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`; if a labeled diagram genuinely clarifies a concept, insert `[[DIAGRAM: short keywords]]`).
-6. NEVER use em-dashes (—) or en-dashes (–) in prose; use commas, colons, or periods instead (keep math minus signs inside formulas untouched).
+6. NEVER use em-dashes or en-dashes in prose; use commas, colons, or periods instead (keep math minus signs inside formulas untouched).
 
 Output ONLY valid JSON:
 {{
@@ -385,7 +396,7 @@ Output ONLY valid JSON:
   "source": "study_pack"
 }}"""
 
-    content = _meta_chat(api_key, prompt, max_tokens=6144, timeout=120)
+    content = _meta_chat(api_entry, prompt, max_tokens=6144, timeout=120)
     parsed = extract_json(content)
     if parsed.get("notes") and len(parsed["notes"]) >= 3:
         parsed["topic_id"] = unit["unit_id"]
@@ -394,10 +405,10 @@ Output ONLY valid JSON:
     raise RuntimeError(f"Failed unit {unit['unit_id']}: insufficient notes")
 
 
-def generate_unit_batch(api_key: str, course: dict, units: list[dict]) -> tuple[dict[str, dict], list[tuple[str, str]]]:
+def generate_unit_batch(api_entry: tuple[str, str], course: dict, units: list[dict]) -> tuple[dict[str, dict], list[tuple[str, str]]]:
     if len(units) == 1:
         try:
-            uid, rec = generate_unit_note(api_key, course, units[0])
+            uid, rec = generate_unit_note(api_entry, course, units[0])
             return {uid: rec}, []
         except Exception as e:
             return {}, [(units[0]["unit_id"], str(e))]
@@ -413,12 +424,13 @@ Generate complete lecture notes for ALL {len(units)} topics below in one JSON ob
 {topics_block}
 
 STRICT RULES for EACH topic:
-1. Write at **university undergraduate level** — defining every technical term, symbol, and theorem immediately.
+1. Write at **university undergraduate level**, defining every technical term, symbol, and theorem immediately.
 2. Jump straight into teaching (NO meta-filler).
 3. **Bold all key terms and definitions**, use generous spacing (`\\n\\n`), and use **Note:** inline for reminders.
-4. Quantitative topics: **2–3 fully worked examples** with step-by-step derivations and units.
+4. Quantitative topics: **2-3 fully worked examples** with step-by-step derivations and units.
 5. Conceptual topics: real-world Nigerian/global applications and **Markdown comparison tables** where helpful (NO inline `<svg>`; use `[[DIAGRAM: short keywords]]` only if needed).
 6. Each topic must have **at least 3 sections** in `notes` and **5 items** in `key_points`.
+7. NEVER use em-dashes or en-dashes in prose; use commas, colons, or periods instead (keep math minus signs inside formulas untouched).
 
 Output ONLY valid JSON:
 {{
@@ -438,7 +450,7 @@ Output ONLY valid JSON:
     failed: list[tuple[str, str]] = []
     expected_ids = {u["unit_id"] for u in units}
     try:
-        content = _meta_chat(api_key, prompt, max_tokens=12288, timeout=150)
+        content = _meta_chat(api_entry, prompt, max_tokens=12288, timeout=150)
         parsed = extract_json(content)
         items = parsed.get("units") if isinstance(parsed, dict) else None
         if isinstance(items, list):
@@ -458,7 +470,7 @@ Output ONLY valid JSON:
         if u["unit_id"] in results:
             continue
         try:
-            uid, rec = generate_unit_note(ACTIVE_KEYS[next(_KEY_COUNTER) % len(ACTIVE_KEYS)], course, u)
+            uid, rec = generate_unit_note(KEY_POOL[next(_KEY_COUNTER) % len(KEY_POOL)], course, u)
             results[uid] = rec
         except Exception as e:
             failed.append((u["unit_id"], str(e)))
@@ -536,12 +548,12 @@ def process_course(c_idx: int, total: int, course: dict, existing_norm: dict[str
         for i in range(0, len(sec_units), UNIT_BATCH_SIZE):
             batches.append(sec_units[i : i + UNIT_BATCH_SIZE])
 
-    batch_workers = max(2, min(len(batches), max(2, len(ACTIVE_KEYS) * 2)))
+    batch_workers = max(2, min(len(batches), max(2, len(KEY_POOL) * 2)))
     with ThreadPoolExecutor(max_workers=batch_workers) as pool:
         futs = [
             pool.submit(
                 generate_unit_batch,
-                ACTIVE_KEYS[next(_KEY_COUNTER) % len(ACTIVE_KEYS)],
+                KEY_POOL[next(_KEY_COUNTER) % len(KEY_POOL)],
                 course,
                 batch,
             )
@@ -568,13 +580,18 @@ def process_course(c_idx: int, total: int, course: dict, existing_norm: dict[str
 
 def main():
     courses = load_pending_first_semester_courses()
+    inf_n = sum(1 for p, _ in KEY_POOL if p == "inferdex")
+    nv_n = sum(1 for p, _ in KEY_POOL if p == "nvidia")
+    meta_n = sum(1 for p, _ in KEY_POOL if p == "meta")
     print(
-        f"Found {len(courses)} ungenerated {SEMESTER}-semester university courses (DRY_RUN={DRY_RUN}, OFFSET={OFFSET}, LIMIT={LIMIT}, CONCURRENCY={COURSE_CONCURRENCY}).",
+        f"Found {len(courses)} ungenerated {SEMESTER}-semester university courses "
+        f"(DRY_RUN={DRY_RUN}, OFFSET={OFFSET}, LIMIT={LIMIT}, CONCURRENCY={COURSE_CONCURRENCY}, "
+        f"KEYS={len(KEY_POOL)} [inferdex={inf_n}, nvidia={nv_n}, meta={meta_n}]).",
         flush=True,
     )
     for i, c in enumerate(courses[:50], 1):
         print(f"  [{i}] {c['code']} - {c['title']} ({len(c['units'])} units)", flush=True)
-    if DRY_RUN or not courses or not ACTIVE_KEYS:
+    if DRY_RUN or not courses or not KEY_POOL:
         return
 
     s3 = get_s3()

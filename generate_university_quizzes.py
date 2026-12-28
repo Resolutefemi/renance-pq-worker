@@ -26,14 +26,26 @@ META_BASE_URL = "https://api.meta.ai/v1"
 META_MODEL = "muse-ember-1.1"
 META_KEYS = [k.strip() for k in os.environ.get("META_API_KEYS", "").split(",") if k.strip()]
 
-USE_INFERDEX = bool(INFERDEX_KEYS)
-USE_NVIDIA = (not USE_INFERDEX) and bool(NVIDIA_KEYS)
-ACTIVE_KEYS = INFERDEX_KEYS if USE_INFERDEX else (NVIDIA_KEYS if USE_NVIDIA else META_KEYS)
+def _build_key_pool() -> list[tuple[str, str]]:
+    """Combine Inferdex and NVIDIA keys (interleaved) into one pool; fall back to Meta only if both are empty."""
+    pool: list[tuple[str, str]] = []
+    if INFERDEX_KEYS or NVIDIA_KEYS:
+        for i_k, n_k in itertools.zip_longest(INFERDEX_KEYS, NVIDIA_KEYS):
+            if i_k:
+                pool.append(("inferdex", i_k))
+            if n_k:
+                pool.append(("nvidia", n_k))
+        return pool
+    return [("meta", k) for k in META_KEYS]
+
+
+# Combined pool: Inferdex (muse-ember-1.1) + NVIDIA NIM interleaved; Meta only if both are empty.
+KEY_POOL: list[tuple[str, str]] = _build_key_pool()
 MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.6") or "1.6")  # ~37.5 RPM/key
-_DEAD_KEYS: set[str] = set()
+_DEAD_KEYS: set[tuple[str, str]] = set()
 _DEAD_LOCK = threading.Lock()
-_KEY_RATE_LOCKS: dict[str, threading.Lock] = {}
-_KEY_LAST_CALL: dict[str, float] = {}
+_KEY_RATE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_KEY_LAST_CALL: dict[tuple[str, str], float] = {}
 _TLS = threading.local()
 
 R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
@@ -57,15 +69,15 @@ def _get_session() -> requests.Session:
     return sess
 
 
-def _pace_key(key: str):
-    lock = _KEY_RATE_LOCKS.setdefault(key, threading.Lock())
+def _pace_key(entry: tuple[str, str]):
+    lock = _KEY_RATE_LOCKS.setdefault(entry, threading.Lock())
     with lock:
         now = time.monotonic()
-        last = _KEY_LAST_CALL.get(key, 0.0)
+        last = _KEY_LAST_CALL.get(entry, 0.0)
         wait = MIN_KEY_INTERVAL - (now - last)
         if wait > 0:
             time.sleep(wait)
-        _KEY_LAST_CALL[key] = time.monotonic()
+        _KEY_LAST_CALL[entry] = time.monotonic()
 
 
 def get_s3():
@@ -139,7 +151,7 @@ def extract_json(text: str):
     raise last_err or ValueError("No JSON found")
 
 
-def generate_unit_quiz(api_key: str, course: dict, uid: str, lesson: dict, spec: tuple[int, int, int]) -> tuple[str, dict]:
+def generate_unit_quiz(api_entry: tuple[str, str], course: dict, uid: str, lesson: dict, spec: tuple[int, int, int]) -> tuple[str, dict]:
     mcq_n, fill_n, theory_n = spec
     summary = lesson.get("summary") or ""
     title = lesson.get("title") or uid
@@ -181,15 +193,17 @@ Output ONLY valid JSON:
 
     last_err = None
     sess = _get_session()
-    start_idx = ACTIVE_KEYS.index(api_key) if api_key in ACTIVE_KEYS else 0
-    for attempt in range(4):
+    start_idx = KEY_POOL.index(api_entry) if api_entry in KEY_POOL else 0
+    attempts = min(6, max(4, len(KEY_POOL)))
+    for attempt in range(attempts):
         with _DEAD_LOCK:
-            live = [k for k in ACTIVE_KEYS if k not in _DEAD_KEYS]
+            live = [e for e in KEY_POOL if e not in _DEAD_KEYS]
         if not live:
             raise RuntimeError("All API keys exhausted (401/402 circuit-breaker tripped)")
-        key = live[(start_idx + attempt) % len(live)]
-        _pace_key(key)
-        if USE_INFERDEX:
+        entry = live[(start_idx + attempt) % len(live)]
+        provider, key = entry
+        _pace_key(entry)
+        if provider == "inferdex":
             url = f"{INFERDEX_BASE_URL}/chat/completions"
             model = INFERDEX_PRIMARY_MODEL if attempt == 0 else INFERDEX_FALLBACK_MODEL
             payload = {
@@ -199,7 +213,7 @@ Output ONLY valid JSON:
                 "temperature": 0.4,
                 "reasoning_effort": "low",
             }
-        elif USE_NVIDIA:
+        elif provider == "nvidia":
             url = f"{NVIDIA_BASE_URL}/chat/completions"
             model = NVIDIA_PRIMARY_MODEL if attempt == 0 else NVIDIA_FALLBACK_MODEL
             payload = {
@@ -227,14 +241,14 @@ Output ONLY valid JSON:
             )
             if resp.status_code in (401, 402):
                 with _DEAD_LOCK:
-                    _DEAD_KEYS.add(key)
-                last_err = RuntimeError(f"HTTP {resp.status_code} key disabled")
+                    _DEAD_KEYS.add(entry)
+                last_err = RuntimeError(f"{provider} HTTP {resp.status_code} key disabled")
                 continue
             if resp.status_code == 429:
                 retry_after = resp.headers.get("Retry-After")
                 wait = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5 * (attempt + 1)
                 time.sleep(min(wait, 20.0))
-                last_err = RuntimeError("HTTP 429 rate limited")
+                last_err = RuntimeError(f"{provider} HTTP 429 rate limited")
                 continue
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"].get("content") or ""
@@ -312,7 +326,14 @@ def sync_pack_quiz_counts(r2_key: str, lessons: dict):
 def main():
     s3 = get_s3()
     packs = load_ready_university_packs()
-    print(f"Checking {len(packs)} ready university packs (DRY_RUN={DRY_RUN}, LIMIT={LIMIT})...", flush=True)
+    inf_n = sum(1 for p, _ in KEY_POOL if p == "inferdex")
+    nv_n = sum(1 for p, _ in KEY_POOL if p == "nvidia")
+    meta_n = sum(1 for p, _ in KEY_POOL if p == "meta")
+    print(
+        f"Checking {len(packs)} ready university packs "
+        f"(DRY_RUN={DRY_RUN}, LIMIT={LIMIT}, KEYS={len(KEY_POOL)} [inferdex={inf_n}, nvidia={nv_n}, meta={meta_n}])...",
+        flush=True,
+    )
 
     processed = 0
     for c_idx, meta in enumerate(packs, 1):
@@ -348,14 +369,14 @@ def main():
 
         processed += 1
         print(f"[{processed}/{len(packs)}] {meta['code']} ({meta['title']}): {len(pending_units)}/{len(lessons)} units need quiz (spec mcq={spec[0]}, fill={spec[1]}, theory={spec[2]})", flush=True)
-        if DRY_RUN or not ACTIVE_KEYS:
+        if DRY_RUN or not KEY_POOL:
             continue
 
         t0 = time.time()
         failed = []
-        with ThreadPoolExecutor(max_workers=max(6, len(ACTIVE_KEYS) * 4)) as pool:
+        with ThreadPoolExecutor(max_workers=max(6, len(KEY_POOL) * 4)) as pool:
             futs = {
-                pool.submit(generate_unit_quiz, ACTIVE_KEYS[i % len(ACTIVE_KEYS)], meta, uid, rec, spec): uid
+                pool.submit(generate_unit_quiz, KEY_POOL[i % len(KEY_POOL)], meta, uid, rec, spec): uid
                 for i, (uid, rec) in enumerate(pending_units)
             }
             for fut in as_completed(futs):
