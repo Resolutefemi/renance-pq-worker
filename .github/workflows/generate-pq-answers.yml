@@ -1,0 +1,47 @@
+name: Generate Missing PQ Answers & Explanations
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "all | theory | objective"
+        required: false
+        default: "all"
+        type: string
+      max_questions:
+        description: "Max questions to process (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      workers:
+        description: "Concurrent workers"
+        required: false
+        default: "6"
+        type: string
+
+jobs:
+  fill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 requests
+
+      - name: Generate missing PQ answers and explanations
+        env:
+          INFERDEX_API_KEYS: ${{ secrets.INFERDEX_API_KEYS }}
+          NVIDIA_API_KEYS: ${{ secrets.NVIDIA_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MODE: ${{ github.event.inputs.mode || 'all' }}
+          MAX_QUESTIONS: ${{ github.event.inputs.max_questions || '0' }}
+          WORKERS: ${{ github.event.inputs.workers || '6' }}
+          SAVE_EVERY: "200"
+        run: python3 generate_pq_answers.py
