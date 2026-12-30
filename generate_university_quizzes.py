@@ -41,7 +41,8 @@ def _build_key_pool() -> list[tuple[str, str]]:
 
 # Combined pool: Inferdex (muse-ember-1.1) + NVIDIA NIM interleaved; Meta only if both are empty.
 KEY_POOL: list[tuple[str, str]] = _build_key_pool()
-MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "2.2") or "2.2")  # ~27 RPM/key
+MIN_KEY_INTERVAL = float(os.environ.get("MIN_KEY_INTERVAL", "1.5") or "1.5")  # ~40 RPM/key
+WORKERS_PER_KEY = max(1, int(os.environ.get("WORKERS_PER_KEY", "2") or "2"))
 _DEAD_KEYS: set[tuple[str, str]] = set()
 _DEAD_LOCK = threading.Lock()
 _KEY_RATE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
