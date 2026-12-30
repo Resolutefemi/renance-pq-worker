@@ -67,3 +67,20 @@ jobs:
           GAP_FILL_ONLY: ${{ github.event.inputs.gap_fill_only || 'false' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: python3 generate_university_first_semester.py
+
+      - name: Generate MCQs & theory questions for newly generated courses
+        if: ${{ github.event.inputs.dry_run != 'true' && github.event.inputs.gap_fill_only != 'true' }}
+        env:
+          INFERDEX_API_KEYS: ${{ secrets.INFERDEX_API_KEYS }}
+          NVIDIA_API_KEYS: ${{ secrets.NVIDIA_API_KEYS }}
+          META_API_KEYS: ${{ secrets.META_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          COURSE_FILTER: ${{ github.event.inputs.course_filter }}
+          COURSE_LIMIT: ${{ github.event.inputs.course_limit || '200' }}
+          COURSE_OFFSET: "0"
+          ONLY_ZERO_MCQS: "true"
+          DRY_RUN: "false"
+        run: python3 generate_university_quizzes.py
