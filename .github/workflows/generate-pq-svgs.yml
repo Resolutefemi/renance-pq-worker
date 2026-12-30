@@ -1,0 +1,41 @@
+name: Generate PQ B&W SVG Diagrams
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_diagrams:
+        description: "Max diagrams to process (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      workers:
+        description: "Concurrent workers"
+        required: false
+        default: "6"
+        type: string
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 requests
+
+      - name: Generate B&W SVG diagrams and upload to R2
+        env:
+          INFERDEX_API_KEYS: ${{ secrets.INFERDEX_API_KEYS }}
+          NVIDIA_API_KEYS: ${{ secrets.NVIDIA_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MAX_DIAGRAMS: ${{ github.event.inputs.max_diagrams || '0' }}
+          WORKERS: ${{ github.event.inputs.workers || '6' }}
+          SAVE_EVERY: "50"
+        run: python3 generate_pq_svgs.py
