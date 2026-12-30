@@ -419,6 +419,22 @@ def main():
                     except Exception as e:
                         failed.append((uid, str(e)))
 
+        # Third pass: final safety retry with cooldown so no unit is ever skipped
+        if failed:
+            retry_ids = [uid for uid, _ in failed]
+            print(f"  Retrying {len(retry_ids)} remaining units for {meta['code']} (pass 3 final)...", flush=True)
+            time.sleep(4.0)
+            failed = []
+            for i, uid in enumerate(retry_ids):
+                try:
+                    u_id, qres = generate_unit_quiz(KEY_POOL[(i + 7) % len(KEY_POOL)], meta, uid, lessons[uid], spec)
+                    lessons[u_id]["quiz"] = qres["quiz"]
+                    if qres["theory"]:
+                        lessons[u_id]["theory_questions"] = qres["theory"]
+                        lessons[u_id]["theory"] = qres["theory"]
+                except Exception as e:
+                    failed.append((uid, str(e)))
+
         if failed:
             print(f"  WARN {len(failed)} failed units for {meta['code']}: {failed[:3]}", flush=True)
 
