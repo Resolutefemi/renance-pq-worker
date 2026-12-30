@@ -375,12 +375,13 @@ def main():
 
         t0 = time.time()
         failed = []
-        workers = max(1, len(KEY_POOL))
+        workers = max(1, len(KEY_POOL) * WORKERS_PER_KEY)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
                 pool.submit(generate_unit_quiz, KEY_POOL[i % len(KEY_POOL)], meta, uid, rec, spec): uid
                 for i, (uid, rec) in enumerate(pending_units)
             }
+            done_u = 0
             for fut in as_completed(futs):
                 uid = futs[fut]
                 try:
@@ -389,24 +390,33 @@ def main():
                     if qres["theory"]:
                         lessons[u_id]["theory_questions"] = qres["theory"]
                         lessons[u_id]["theory"] = qres["theory"]
+                    done_u += 1
+                    if done_u % 15 == 0:
+                        print(f"    ... {meta['code']}: {done_u}/{len(pending_units)} units done ({time.time()-t0:.0f}s)", flush=True)
                 except Exception as e:
                     failed.append((uid, str(e)))
 
-        # Second pass: retry any failed unit so we never silently skip missing quiz units
+        # Second pass: retry any failed unit in parallel so we never silently skip missing quiz units
         if failed:
             retry_ids = [uid for uid, _ in failed]
-            print(f"  Retrying {len(retry_ids)} failed quiz units for {meta['code']} (pass 2)...", flush=True)
-            time.sleep(3.0)
+            print(f"  Retrying {len(retry_ids)} failed quiz units for {meta['code']} in parallel (pass 2)...", flush=True)
+            time.sleep(2.0)
             failed = []
-            for i, uid in enumerate(retry_ids):
-                try:
-                    u_id, qres = generate_unit_quiz(KEY_POOL[i % len(KEY_POOL)], meta, uid, lessons[uid], spec)
-                    lessons[u_id]["quiz"] = qres["quiz"]
-                    if qres["theory"]:
-                        lessons[u_id]["theory_questions"] = qres["theory"]
-                        lessons[u_id]["theory"] = qres["theory"]
-                except Exception as e:
-                    failed.append((uid, str(e)))
+            with ThreadPoolExecutor(max_workers=min(workers, len(retry_ids))) as pool:
+                futs2 = {
+                    pool.submit(generate_unit_quiz, KEY_POOL[(i + 3) % len(KEY_POOL)], meta, uid, lessons[uid], spec): uid
+                    for i, uid in enumerate(retry_ids)
+                }
+                for fut in as_completed(futs2):
+                    uid = futs2[fut]
+                    try:
+                        u_id, qres = fut.result()
+                        lessons[u_id]["quiz"] = qres["quiz"]
+                        if qres["theory"]:
+                            lessons[u_id]["theory_questions"] = qres["theory"]
+                            lessons[u_id]["theory"] = qres["theory"]
+                    except Exception as e:
+                        failed.append((uid, str(e)))
 
         if failed:
             print(f"  WARN {len(failed)} failed units for {meta['code']}: {failed[:3]}", flush=True)
